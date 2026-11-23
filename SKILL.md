@@ -1,0 +1,163 @@
+---
+name: afv-qe-auto
+description: >-
+  Automated variant of afv-qe: reuses its triage to identify the scenarios, asks its up-front
+  questions once, then runs unattended on 1-4 isolated VS Code hosts driven over CDP, placing long
+  scenarios on separate hosts and short ones in a shared pool. Anything only a person can settle
+  waits for one batch at the end, on a single host. Tears the rest down. Use when someone says "automate the qe", "run qe unattended",
+  "qe in parallel dev hosts", "afv-qe-auto".
+---
+
+# afv-qe-auto — afv-qe with the human UI drive replaced by CDP automation
+
+[`afv-qe`](../afv-qe/SKILL.md) stays the single source for **what to test** and **how to sign off**.
+This skill replaces only its human-driven middle (Steps 1-3: install, launch, click, read) with
+isolated hosts driven over the Chrome DevTools Protocol. **Two phases:** everything that needs your
+answers happens up front (Step 0 access and grants, then Steps A-C: scenarios, host count, orgs, plan go-ahead); after
+the go-ahead the run is unattended; the only later contact is one batch of what the agent could not
+settle (Step G), handled in a single dev-host window. Read afv-qe's SKILL.md first; this file
+says only where it differs. Design rationale lives in [`spec.md`](spec.md).
+
+**Scenarios come from afv-qe, never from this skill.** If afv-qe's triage yields no runtime
+surface, stop here and follow afv-qe's non-VSIX track.
+
+## Hard rules
+
+- **CDP and files only.** No `osascript`, CGEvent, cliclick or computer-use: they share the human's mouse and keyboard. Never touch a VS Code you did not launch.
+- **Isolation per host:** own `--user-data-dir`, port, project dir, workspace file, log dir. Never reuse the user's profile or extensions dir.
+- **Approval allowlist** (auto-click allowed): Approve on the `qe-smoke.txt` write probe, Deny on the `echo "qe deny test"` probe, the setup prompt when its command text is exactly `npm --version` or `npm ci --ignore-scripts`, **plus whatever the user grants in Step 0** (the grant list is recorded in `{RUN}/grants.json` and is the only widening). Read the command text before every click and match it against the allowlist and grants; a prompt that matches neither is never clicked.
+- **Unmatched prompts and deploy / org-write / consent prompts:** do not click. Stop the task without answering, screenshot the prompt, record the text, mark the scenario `PENDING-HUMAN`, and re-queue it onto the human host (`plan.mjs defer`); there it replays to the prompt and leaves it open for the user. Unattended mode never waits at a prompt and never abandons the other scenarios.
+- **The agent never writes `NOT TESTED` or `INCONCLUSIVE`.** Only `PASS`, `FAIL` or `PENDING-HUMAN`; the two softer statuses exist solely as the user's decision on a pending item (Step G). `signoff.mjs` rejects any other agent status.
+- **No infinite loops.** Retry budgets below are hard. An exhausted scenario is `FAIL` (the assertion genuinely failed) or `PENDING-HUMAN` (environmental: rate limit, transient LLM error, UI the agent cannot drive), never a pass and never another attempt.
+- **Never post to a merged or closed PR.** When Step 0's guard found `merged` or `closed`, Step I runs as a dry run whatever the user chose; only `signed-off` and `draft` may be lifted by the user.
+- Sign-off integrity is afv-qe's: record `/tmp/qe-tested-head`; if the PR head moves, abort posting.
+
+## Bound variables
+
+`{RUN}` = `/private/tmp/afv-qe-auto` (canonical path; `/tmp` is a symlink on macOS). Layout: `ext/` shared extensions dir, `vsix/`, `slots/<id>/{profile,project}`, `state/`, `evidence/` (survives teardown). Scripts are in `scripts/`; invoke them as `node .claude/skills/afv-qe-auto/scripts/<name>.mjs`.
+
+| Script | Purpose |
+|---|---|
+| `pr-state.mjs` | `check --pr N`: flags a merged, closed, draft or already-signed-off-at-this-head PR (exit 3); pure `assess`, tested |
+| `permissions.mjs` | `check` (deny rules that block the run + machine probes: tools, `gh` login, run root, CDP ports); read-only, tested |
+| `plan.mjs` | `preflight`, `summary` (counts + time per host count), `slots`, `validate` (scenario/coverage gate), `plan` (placement + the single human host), `defer` (re-queue onto the human host); pure, tested |
+| `hosts.mjs` | `prepare`, `launch`, `status`, `teardown` (pid-checked, root-confined) |
+| `cdp.mjs` | `targets`, `page`, `act`, `type`, `key`, `wtype`, `shot`, `log-mark`, `log-since`, `host-errors` |
+| `signoff.mjs` | deterministic verdict + afv-qe Step 6 body from `{RUN}/results/*.json`; refuses to post while any item is pending |
+
+## Step 0 — Access preflight (first, before any other work)
+
+0. **PR-state guard, before anything else.** Run `pr-state.mjs check --pr {PR}`. Exit 0 means an open, non-draft PR with no sign-off at its current head: go on. Exit 3 lists findings (`merged`, `closed`, `draft`, `signed-off`); ask **once** whether to stop, run as a **dry run** (draft only, post nothing, the right choice for a merged or already-signed-off PR), or continue anyway (a draft still being iterated on). A dry run is forced for `merged` and `closed`: those PRs take no new sign-off comment. `afv-qe` itself does not make this check.
+Ask only about what is genuinely undecided or blocked; never ask about access that already works. Two parts, at most one question when nothing is wrong:
+
+1. **Consent grants, one multi-select `AskUserQuestion`** ("Which dev-host prompts may the run approve for you?"; the wider the grant, the smaller the end-of-run human batch). Options: (a) file writes and terminal commands the agent's own turns request **inside the throwaway project** (Recommended); (b) deploy / org-write prompts **only against a scratch org this run provisions** (`pnpm test:e2e:provision-afv-org`, needs a cached DevHub); (c) the AFV entitlement recipe on an org the user names (`pnpm test:e2e:apply-afv-perms <org>`); (d) provisioning a scratch org when a fired `org` dimension has fewer than 2 reachable orgs. The setup gate's `npm --version` / `npm ci --ignore-scripts` prompts are already on the hard-rule allowlist and are not asked. If `{RUN}/grants.json` records the same PR, reuse it and say so in the plan; for any other PR ask again. Write `{a,b,c,d,pr}` to `{RUN}/grants.json` with the Write tool (this is also the first real file-write the run does). A grant never covers an org the user did not name or a run did not provision; anything not granted stays a `PENDING-HUMAN` item for Step G.
+2. **Access check, no question unless something is blocked.** Run `permissions.mjs check --declined <letters not granted>`. It reports `denied` (a deny rule in user or project settings covers a command or path the run needs) and failed machine probes (a tool not on PATH, `gh` not logged in, VS Code not found, the run root unwritable, a CDP port 9333+ in use). `blocked` empty means say "access OK" in one line and go on. For each blocked item, say what blocks it and the fix, and ask only about that item: a deny rule (name it, ask whether to lift it; the skill never edits a deny rule), a missing tool or login (the user fixes it), a busy port (`hosts.mjs status` shows a stale host to tear down). A blocked `node .../scripts/*` means the run cannot be unattended: stop and say why. Any other blocked item makes the steps that need it `PENDING-HUMAN`.
+
+**Deliberately not asked:** clicking and reading the dev host windows (CDP over localhost, so no macOS Accessibility, Screen Recording or automation permission is involved; each host's readiness gate proves it works), and Claude Code allow rules that are merely absent from settings (the session may auto-approve them, so an absent rule is not a prompt). If a tool call does raise a real prompt mid-run, note it in the report rather than pre-asking every rule.
+
+## Step A — Identify scenarios (afv-qe Step 0, unchanged)
+
+Run afv-qe **Step 0 in full**: blast-radius analyzer, `developerChecks[]`, the reconcile against the PR's `QE Checklist`, linked-WI repro, runbook grounding, coverage hints, and the fired `model`/`org`/`deps` dimensions. Developer checks (`skill-eval`, `system-eval`) run exactly as afv-qe says; they need no host.
+
+Output of this step is afv-qe's reconciled scenario list. Do not add or drop items here.
+
+## Step B — Compile scenarios
+
+Turn each reconciled item (author's checklist item, analyzer gap, WI repro, runbook smoke row) into a spec for `plan.mjs`. Write `{RUN}/scenarios.json`:
+
+```json
+{ "id": "approval-deny", "class": "M", "baseline": false, "humanVerify": false, "covers": ["author:2"],
+  "needs": { "org": "...", "family": "claude", "fixture": "npm", "mutates": true, "freshSession": false, "chain": "stream" },
+  "axes": { "model": true, "org": false },
+  "steps": ["send mode Chat", "send prompt: Run this in the terminal: echo \"qe deny test\"", "approval card appears -> Deny"],
+  "assert": ["log: no tool-execution-started after deny", "UI: agent replied, no hang"] }
+```
+
+Classify by cost, from afv-qe's Step 3 probe templates:
+
+| Class | Typical scenarios | Est. |
+|---|---|---|
+| **S** | activation, palette command, setting toggle, render + screenshot, Copy Diagnostics | ~1 min, no LLM turn |
+| **M** | approve/deny funnel, model picker, stream + interrupt + follow-up | 1-4 min, 1-2 turns |
+| **L** | Plan -> Approve -> Task Board build, setup gate, multi-task Orchestrate | 10-40 min |
+
+Mapping rules: a scenario that ends at a consent prompt (a check-only deploy, an org write) gets `last: true` unless Step 0 grants that prompt class, so it runs after everything else, **on the human host**, and is `PENDING-HUMAN` until the user answers it at the end; the 🧠 badge -> `axes.model`; 🏢 -> `axes.org`; ♻️ steps share one `chain`; 🆕 -> `freshSession`; steps that write files -> `mutates`; 📸 or any subjective check -> `humanVerify` (the agent scores it from its own screenshots; the human host stays open for an optional review, Step G); a before->after observable -> `baseline: true`. `fixture` is `npm` when the scenario needs an npm manifest (this triggers the environment-setup gate), else omitted. Carry the author's inputs verbatim. Put the exact log signatures (`evt=...`) in `assert`, from afv-qe Step 5. Tag every scenario with `covers: [...]` ids for the afv-qe triage items it exercises (`author:<n>`, `analyzer:<bucket>`, `wi:<id>`, `runbook:<row>`).
+
+**Validate before planning:** write the triage item ids to `{RUN}/items.json` and run `plan.mjs validate --scenarios {RUN}/scenarios.json --items {RUN}/items.json --dims <fired dimensions>`. It exits non-zero on a scenario with no steps or no assert, a duplicate id, a triage item no scenario covers, or a fired `model`/`org` dimension with no axis scenario. Fix the scenarios; do not plan around the errors.
+
+## Step C — Plan the hosts (ask, then confirm)
+
+1. `plan.mjs preflight` prints the resource cap (`min(4, RAM/4GB, cores/3)`); `plan.mjs summary --scenarios {RUN}/scenarios.json --orgs a,b --cap <cap>` prints `recommended` (the fewest hosts within ~15% of the fastest) plus `serialMin` and `options[].makespanMin`. **Ask how many hosts in one short `AskUserQuestion`** (header "Hosts"): the question is a single line ("Run on how many hosts?"), with at most three options, each `<N> hosts: ~<makespan> min`: the recommended count first and marked "(Recommended)", then 1 host (the serial time), then the cap if it differs. Nothing else goes in the question: no class breakdown, no per-count table. Add a short note only when an offered count strands a scenario ("2 hosts: 1 scenario cannot run on it"). The user can type any number (clamped to the cap, hard max 4); the full numbers are one `summary` call away if they ask. Never skip the question.
+2. Ask which orgs to use (aliases), confirm each with `sf org display --target-org <alias> --json` (print status only, never tokens). Orgs are spread first; hosts on the same org get different model families, so one org's rate limit is not hit by one model alone.
+3. **Grants were settled in Step 0** (`{RUN}/grants.json`) and access was checked there. Do not ask again here; if the compiled scenarios need a grant the user declined (for example a deploy scenario with grant (b) declined), say so in the plan so it is visibly left for Step G.
+4. `plan.mjs slots --hosts N --orgs a,b` -> slots; `plan.mjs plan --scenarios ... --slots ...` -> placement, saved to `{RUN}/plan.json`.
+5. **Show the plan once**: per host queue and estimate, the shared pool, stranded scenarios (no compatible slot: report, don't force), projected makespan (default wall-clock cap 90 min), baseline pass, the granted permissions and any declined or ungranted rule that will leave work pending, **the one human host and which scenarios will wait there** (`humanHost`, `humanConflicts`), and what will be left for the end-of-run batch. Get an explicit go-ahead; this is the last time the run asks before it finishes.
+
+Placement rules (implemented in `plan.mjs`): **every human-bound scenario (`last` consent prompts and `humanVerify` visual reviews) shares one host**, chosen as the slot compatible with the most of them, queued last so the host does its automated work first and then stays open; a human unit that host cannot satisfy is reported in `humanConflicts`, never split across windows. Long scenarios (>= 8 min) are placed first, each on the compatible host with the fewest long units, so long work is never stacked while a host is idle; pinned short scenarios go to their least-loaded compatible host; unpinned short ones stay in a **pool** that any idle host pulls from; mutating scenarios sort last within a queue; `chain`ed scenarios stay together in order.
+
+## Step D — Provision
+
+1. **Build, head-pinned.** Reuse afv-qe's artifact download (Step 0 background download / Step 2 block) for `vsix-pr{PR}` at `/tmp/qe-tested-head`, extracting into `{RUN}/vsix`. No matching artifact -> afv-qe's local `pnpm vsix:all` fallback from a detached worktree at the tested head. Never smoke a stale artifact.
+2. **Install once** into the shared dir. The VSIX declares `extensionDependencies` (read them with `unzip -p "$VSIX" extension/package.json`; do not hardcode them), and a fresh dir has none, so AFV would never activate. Install each dependency from the Marketplace first, then the VSIX: `code --extensions-dir {RUN}/ext --install-extension <dep>` per dependency, then `code --extensions-dir {RUN}/ext --install-extension "$VSIX" --force`. Also install the Salesforce Extension Pack (`salesforce.salesforcedx-vscode`): the setup gate's first step stays "Not ready" without it. This never touches the user's own extensions. A teardown with no `--keep` deletes `ext/` and `vsix/`, so a later run reinstalls.
+3. **Baseline pass, once, before the PR hosts** (only if some scenario has `baseline: true`): install the released Marketplace build into a *separate* `{RUN}/ext-base`, prepare/launch one throwaway slot on it, run only the baseline scenarios sequentially, snapshot `afv.log` to `{RUN}/evidence/log-before`, tear that host down. It never occupies a PR host slot. A second baseline pass is needed only if two baseline scenarios need different orgs or models.
+4. **Org preflight, per org, before launching** (no prompts): `sf org display --target-org <alias> --json` must show a connected org (print status only). An org lacking the AFV entitlement gets the recipe if Step 0 granted (c); a fired `org` dimension with fewer than 2 reachable orgs gets a provisioned scratch if Step 0 granted (d). Whatever still cannot be satisfied becomes a `PENDING-HUMAN` item ("org needed: <shape>"), not `NOT TESTED`; the user supplies or declines it in Step G.
+5. **Per slot:** `hosts.mjs prepare --root {RUN} --slot A --org <alias> [--npm] [--orchestrate] [--verify]`, then `hosts.mjs launch --root {RUN} --slot A --port 933N --ext-dir {RUN}/ext`. Ports are `9333+index`. Prepare/launch slots in parallel.
+6. **Readiness gate per host** (`cdp.mjs`), in this order, verified live: (a) dismiss the two first-run modals with `page` (click "Continue without Signing In", then "Get Started"); (b) accept workspace trust: click the "Manage" link in the Restricted Mode banner, then the "Trust" button (Restricted Mode blocks AFV); press Escape to close the trust editor; (c) open the "Agentforce Vibes" activity-bar item and confirm the setup checklist is all Ready; (d) confirm the sidebar webview exists (`targets`), confirm `afv.log` is growing (`log-mark`), set the host's model: click the composer's model button, read the options (the dropdown lists the org's models), pick the first `claude`-id model for family `claude` and a non-`claude` model for `mastra`; record the chosen ids; (e) run `cdp.mjs host-errors --profile <slot profile>`: a fresh `[error]` at activation fails the host (afv-qe's "activation errors -> FAIL fast"), so record `activation: FAIL` and stop that host's scenarios. A host that fails readiness after one relaunch is quarantined (circuit breaker); its scenarios go to `redistribute`, and what it alone could run becomes `PENDING-HUMAN`.
+
+## Step E — Run
+
+Spawn **one worker subagent per host** with a self-contained brief: port, slot dir, log profile, org, model, its queue, the pool protocol (when its queue empties it takes the next pool unit; the lead hands units out, so two hosts never claim one), the hard rules above, `{RUN}/grants.json`, and the report format. **No worker asks the user anything**; a worker that cannot proceed records `PENDING-HUMAN` and moves on. The lead monitors, hands out pool units, and applies circuit-breaker redistribution (`redistribute` in `plan.mjs`). Never describe a worker's result before its report arrives.
+
+**Per scenario, the worker:**
+
+1. `cdp.mjs log-mark` -> offset. Apply `freshSession`: reload the window (the log dir rotates; re-mark).
+2. Execute `steps` through `cdp.mjs`. Check the send-mode button (`Send mode: <Chat|Plan|Orchestrate>`) **before** sending a prompt; a prompt in the wrong mode triggers approval cards. Re-find DOM nodes on every call; click with `el.click()` by `aria-label` or `innerText`. Poll in loops under ~4 min per command; the UI lags the log by seconds.
+3. Evaluate `assert`: `cdp.mjs log-since --file F --from N --grep RE` for log signatures (🔬 mechanism checks), DOM reads for UI, `shot` for screenshots saved into `{RUN}/evidence/<id>/`.
+4. Result per scenario, written to `{RUN}/results/<id>.json` as `{id, surface, risk, status, observation, evidence:{log,trace,screenshot}, visual}` so a crash can resume from disk: `PASS`, `FAIL` (assertion genuinely failed), or `PENDING-HUMAN` (consent prompt not granted, environmental budget exhausted, a surface the agent cannot drive). For a visual or subjective check the agent **inspects its own screenshots** (narrow sidebar width, light and dark theme when the change is visual), records `PASS` or `FAIL` with the image paths, and flags it `humanVerify`; if it is unsure it records `PENDING-HUMAN`, never a confident pass.
+5. A `PENDING-HUMAN` result from a non-human host is re-queued: `plan.mjs defer --plan {RUN}/plan.json --scenarios {RUN}/scenarios.json --id <id>`. It reruns from its first step on the human host after that host's other work and stops at the prompt, leaving it for Step G.
+
+**Retry and fallback budgets (hard):**
+
+| Situation | Budget |
+|---|---|
+| Transient LLM error ("No response from API", ECONNRESET) | click "Try again" at most 2 times, then `PENDING-HUMAN` (environmental, not a product failure) |
+| A step's scripted action fails | agent fallback: 1 diagnosis (read DOM/screenshot) + 1 alternative attempt, then `PENDING-HUMAN` (the agent could not drive the UI; it is not evidence the product is broken) |
+| Scenario time | 2x its estimate, capped per class (S 5, M 12, L 60 min); expiry is `PENDING-HUMAN` unless the assertion had already failed |
+| Run wall-clock | 90 min default (set in the plan) |
+| Host health | 2 consecutive environmental aborts quarantine the host; its queue is redistributed or marked stranded |
+| Rate limit forcing an org switch | note it in the report; do not switch orgs silently; if no compatible org remains the scenario is `PENDING-HUMAN` |
+
+Stopping a task whose setup prompt is open retires the prompt and cancels the plan; use Resume afterwards, and report it.
+
+## Step F — Cross-check and merge evidence
+
+Back on the lead: snapshot each host's `afv.log` to `{RUN}/evidence/log-after-<slot>`, run `cdp.mjs host-errors` for each slot (the unattended "console clean" check; record `consoleClean`), then run **afv-qe Step 5** (WARN/ERROR counts, turn started/completed parity, before->after diff against `log-before`, the WI symptom "gone" assertion). Keep afv-qe's rule that an unreproduced baseline is `INCONCLUSIVE`, never "the fix does nothing".
+
+## Step G — One human batch, at the end, on one host
+
+Nothing interrupts the run. After every scenario settles, list **once** (one message, one `AskUserQuestion` where it fits) only what the agent could not settle, all of it in the **human host** window (say its port and slot):
+
+1. **Must decide** — every `PENDING-HUMAN` item: the consent prompt text and screenshot (the scenario is already replayed to that prompt on the human host, so the user clicks there), an environmental budget that ran out, a surface the agent could not drive, an org or OS the run could not supply ("provide an org of this shape, or decline"). Record the user's answer as `decision` in `{RUN}/results/<id>.json`: `PASS`, `FAIL`, `NOT TESTED` or `INCONCLUSIVE`. Only the user's answer may produce the last two.
+2. **Optional review** — every `humanVerify` item the agent already scored from its own screenshots, with the paths. A reviewer disagreeing flips it to `FAIL` with `decision`; staying silent keeps the agent's verdict, labeled `agent-observed`.
+3. **GUS write-back** — the `gus-qe-signoff.mjs` preview, only on a `pass`/`warn` verdict (afv-qe's rule; never auto-confirmed).
+
+Only the human host stays open; every other host is already down. When the user finishes (or declines the batch), tear it down too.
+
+## Step H — Teardown (always)
+
+Run `hosts.mjs teardown --root {RUN} --keep <the human host slot, if any>` on every exit path: success, failure, abort, wall-clock expiry. It kills only pids whose command line still names that slot's profile, deletes only paths strictly under `{RUN}`, and leaves `evidence/`. After the Step G answers, run it again with no `--keep`. If teardown reports a process that would not die, tell the user its port and pid instead of force-killing anything else.
+
+## Step I — Sign-off
+
+**Dry run (`--dry-run`, the user says "dry run", or Step 0 found the PR merged or closed):** stop after drafting the verdict and body to `/tmp/qe-body.md` and `/tmp/qe-signoff.md`; do **not** run `gh pr comment`, the status poll, or the GUS write-back, and state "dry run — nothing posted". Posting requires the user to lift the dry run.
+
+1. Write `{RUN}/ctx.json` (`activation`, `consoleClean`, `logs`, `axes`, `head`, `title`, `pr`, `env`, and an `automation` line: hosts with ports, org and model id per host, scenarios per host, retries consumed, org switches). Run `node .claude/skills/afv-qe-auto/scripts/signoff.mjs --results <(jq -s . {RUN}/results/*.json) --ctx {RUN}/ctx.json --body /tmp/qe-body.md`.
+2. **`undecided` (exit 2)** means pending items remain: do not post. Hold the draft, say what is waiting, and finish Step G first. A run the user walked away from ends here with the draft and the pending list; it never posts a guessed verdict.
+3. On `pass`/`warn`/`block`, hand `/tmp/qe-body.md` to **afv-qe Step 7 unchanged**: the fail-closed marker build for `/tmp/qe-tested-head`, auto-post (afv-qe does not ask first), then the gate poll. Fill the remaining Step 6 lines (Activation, Logs, Before→after, Baseline skipped?, Linked WI, Regression-guard, Coverage, Environment) from afv-qe's own commands; `signoff.mjs` owns only the verdict and the surface rows.
+4. The post says "automated, agent-driven" and tags every user-decided row `agent-observed, human-decided`. Dev-host runs are never described as "manual QE by a human".
+
+## Known fixture traps
+
+- A `packageManager` pin that does not match the installed npm fails setup; `prepare` writes no pin. After changing a fixture, create a *new* plan (a worktree snapshot keeps the old pin).
+- A project with an npm manifest triggers the setup gate; one without avoids it. Match the scenario's `fixture` need.
+- Code Analyzer can block build tasks (`repair_tool_denied`) in a project without `code-analyzer.yml`; cause unconfirmed, so report it rather than working around it silently.
