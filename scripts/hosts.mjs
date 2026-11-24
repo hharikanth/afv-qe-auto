@@ -4,7 +4,7 @@
 // Dependency-free; every kill is gated on a recorded pid whose command line still names our profile, so a user's own VS Code is never touched.
 //
 // Usage:
-//   hosts.mjs prepare  --root R --slot A --org ALIAS [--npm] [--orchestrate] [--verify]
+//   hosts.mjs prepare  --root R --slot A --org ALIAS [--npm] [--orchestrate] [--verify] [--color NAME|#HEX]
 //   hosts.mjs launch   --root R --slot A --port P --ext-dir DIR [--bin PATH]
 //   hosts.mjs status   --root R
 //   hosts.mjs teardown --root R [--keep A,B]     # kills + deletes dirs for every slot not kept; evidence/ survives
@@ -58,27 +58,45 @@ export function buildLaunchArgs({ port, profile, extDir, workspace }) {
 	]
 }
 
-/** Dark yellow marks a QE-driven window so nobody types into it by mistake; the window border and the chrome edges all carry it. */
-export const QE_BORDER_COLOR = "#B8860B"
+/** Named colours a person can pick for the QE window border; blue is the default. */
+export const QE_PALETTE = {
+	blue: "#1F6FEB",
+	purple: "#B39DDB",
+	green: "#1E7B34",
+	orange: "#D35400",
+}
+export const QE_DEFAULT_COLOR = QE_PALETTE.blue
 
-/** @type {Record<string, string>} */
-export const QE_COLOR_CUSTOMIZATIONS = {
-	"window.activeBorder": QE_BORDER_COLOR,
-	"window.inactiveBorder": QE_BORDER_COLOR,
-	"titleBar.activeBackground": QE_BORDER_COLOR,
-	"titleBar.inactiveBackground": QE_BORDER_COLOR,
-	"titleBar.border": QE_BORDER_COLOR,
-	"statusBar.border": QE_BORDER_COLOR,
-	"activityBar.border": QE_BORDER_COLOR,
+const HEX_COLOR = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i
+
+/** A palette name (case-insensitive, spaces or dashes) or a `#rgb`/`#rrggbb` hex to a hex; empty means the blue default and anything else throws, so a typo never paints the wrong colour. @param {string} [input] */
+export function resolveColor(input) {
+	const raw = (input ?? "").trim()
+	if (!raw) return QE_DEFAULT_COLOR
+	if (HEX_COLOR.test(raw)) return raw.toUpperCase()
+	const hex = /** @type {Record<string, string>} */ (QE_PALETTE)[raw.toLowerCase().replace(/\s+/g, "-")]
+	if (!hex) throw new Error(`unknown colour "${raw}"; use one of ${Object.keys(QE_PALETTE).join(", ")} or a #rrggbb hex`)
+	return hex
 }
 
-/** Profile `User/settings.json` for a QE slot; workspace trust stays enabled and is accepted through the UI. @param {{ orchestrate?: boolean, verify?: boolean }} o */
-export function buildSettings({ orchestrate = false, verify = false }) {
+/** A coloured window marks a QE-driven host so nobody types into it by mistake; the window border and the chrome edges all carry it. @param {string} color */
+export const colorCustomizations = (color) => ({
+	"window.activeBorder": color,
+	"window.inactiveBorder": color,
+	"titleBar.activeBackground": color,
+	"titleBar.inactiveBackground": color,
+	"titleBar.border": color,
+	"statusBar.border": color,
+	"activityBar.border": color,
+})
+
+/** Profile `User/settings.json` for a QE slot; workspace trust stays enabled and is accepted through the UI. @param {{ orchestrate?: boolean, verify?: boolean, color?: string }} o */
+export function buildSettings({ orchestrate = false, verify = false, color }) {
 	return {
 		"salesforce.einsteinForDevelopers.advanced.debugLogging": true,
 		"editor.accessibilitySupport": "on",
 		"security.workspace.trust.enabled": true,
-		"workbench.colorCustomizations": QE_COLOR_CUSTOMIZATIONS,
+		"workbench.colorCustomizations": colorCustomizations(resolveColor(color)),
 		...(orchestrate && { "salesforce.einsteinForDevelopers.orchestrate.enabled": true }),
 		...(verify && { "salesforce.einsteinForDevelopers.orchestrate.verifyWithModel": true }),
 	}
@@ -97,8 +115,18 @@ export const isOurProcess = (command, profile) => command.includes(profile)
 export const lockOnly = (cwd) =>
 	execFileSync("npm", ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], { cwd, stdio: "ignore" })
 
-/** Write the throwaway sfdx project (+ optional npm manifest with one devDependency and its lockfile, no packageManager pin) and the profile settings. @param {{ root: string, slot: string, org: string, npm?: boolean, orchestrate?: boolean, verify?: boolean, git?: boolean, lock?: (cwd: string) => void }} o */
-export function prepareSlot({ root, slot, org, npm = false, orchestrate = false, verify = false, git = true, lock = lockOnly }) {
+/** Write the throwaway sfdx project (+ optional npm manifest with one devDependency and its lockfile, no packageManager pin) and the profile settings. @param {{ root: string, slot: string, org: string, npm?: boolean, orchestrate?: boolean, verify?: boolean, color?: string, git?: boolean, lock?: (cwd: string) => void }} o */
+export function prepareSlot({
+	root,
+	slot,
+	org,
+	npm = false,
+	orchestrate = false,
+	verify = false,
+	color,
+	git = true,
+	lock = lockOnly,
+}) {
 	const p = slotPaths(root, slot)
 	/** @param {string} f @param {string | object} body */
 	const write = (f, body) => {
@@ -125,7 +153,7 @@ export function prepareSlot({ root, slot, org, npm = false, orchestrate = false,
 		})
 		lock(p.project)
 	}
-	write(path.join(p.profile, "User", "settings.json"), buildSettings({ orchestrate, verify }))
+	write(path.join(p.profile, "User", "settings.json"), buildSettings({ orchestrate, verify, color }))
 	if (git) {
 		execFileSync("git", ["init", "-q"], { cwd: p.project })
 		execFileSync("git", ["add", "-A"], { cwd: p.project })
@@ -195,6 +223,7 @@ async function main(argv) {
 					npm: has("--npm"),
 					orchestrate: has("--orchestrate"),
 					verify: has("--verify"),
+					color: flags.color,
 				}),
 			),
 		)

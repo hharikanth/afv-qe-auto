@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it } from "vitest"
 import {
 	buildLaunchArgs,
@@ -13,7 +14,9 @@ import {
 	isOurProcess,
 	isUnderRoot,
 	prepareSlot,
-	QE_BORDER_COLOR,
+	QE_DEFAULT_COLOR,
+	QE_PALETTE,
+	resolveColor,
 	slotPaths,
 } from "../hosts.mjs"
 
@@ -67,13 +70,45 @@ describe("buildSettings", () => {
 })
 
 describe("QE window border", () => {
-	it("paints the window border dark yellow whatever flags a slot runs with", () => {
+	it("defaults to blue whatever flags a slot runs with", () => {
 		for (const o of [{}, { orchestrate: true, verify: true }]) {
 			const colors = buildSettings(o)["workbench.colorCustomizations"]
-			expect(colors["window.activeBorder"]).toBe(QE_BORDER_COLOR)
-			expect(colors["window.inactiveBorder"]).toBe(QE_BORDER_COLOR)
+			expect(colors["window.activeBorder"]).toBe(QE_DEFAULT_COLOR)
+			expect(colors["window.inactiveBorder"]).toBe(QE_DEFAULT_COLOR)
 		}
-		expect(QE_BORDER_COLOR).toBe("#B8860B")
+		expect(QE_DEFAULT_COLOR).toBe(QE_PALETTE.blue)
+	})
+	it("paints the chosen colour on the window border and every chrome edge", () => {
+		const colors = buildSettings({ color: "green" })["workbench.colorCustomizations"]
+		expect(new Set(Object.values(colors))).toEqual(new Set([QE_PALETTE.green]))
+		expect(Object.keys(colors)).toContain("titleBar.border")
+	})
+})
+
+describe("resolveColor", () => {
+	it("falls back to blue for no input", () => {
+		expect(resolveColor()).toBe(QE_PALETTE.blue)
+		expect(resolveColor("  ")).toBe(QE_PALETTE.blue)
+	})
+	it("accepts a palette name in any case and ignores surrounding space", () => {
+		expect(resolveColor("Purple")).toBe("#B39DDB")
+		expect(resolveColor(" ORANGE ")).toBe("#D35400")
+	})
+	it("accepts a short or long hex and normalizes its case", () => {
+		expect(resolveColor("#abc")).toBe("#ABC")
+		expect(resolveColor("#ff8800")).toBe("#FF8800")
+	})
+	it("keeps one shade per colour, so shaded names are not accepted", () => {
+		expect(Object.keys(QE_PALETTE)).toEqual(["blue", "purple", "green", "orange"])
+		expect(() => resolveColor("dark green")).toThrow(/unknown colour/)
+		expect(() => resolveColor("light purple")).toThrow(/unknown colour/)
+		expect(() => resolveColor("yellow")).toThrow(/unknown colour/)
+		expect(() => resolveColor("red")).toThrow(/unknown colour/)
+	})
+	it("rejects an unknown name or a malformed hex, listing the palette", () => {
+		expect(() => resolveColor("chartreuse")).toThrow(/unknown colour "chartreuse".*blue/)
+		expect(() => resolveColor("#12")).toThrow(/unknown colour/)
+		expect(() => resolveColor("#gggggg")).toThrow(/unknown colour/)
 	})
 })
 
@@ -114,6 +149,37 @@ describe("prepareSlot", () => {
 		const p = prepareSlot({ root, slot: "B", org: "o", git: false })
 		expect(fs.existsSync(path.join(p.project, "package.json"))).toBe(false)
 		expect(fs.existsSync(path.join(p.project, "package-lock.json"))).toBe(false)
+	})
+	it("writes the chosen colour into the profile settings", () => {
+		const p = prepareSlot({ root: mkTmp(), slot: "C", org: "o", git: false, color: "purple" })
+		const settings = JSON.parse(fs.readFileSync(path.join(p.profile, "User", "settings.json"), "utf8"))
+		expect(settings["workbench.colorCustomizations"]["window.activeBorder"]).toBe(QE_PALETTE.purple)
+	})
+})
+
+describe("prepare CLI", () => {
+	const script = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "hosts.mjs")
+	const border = (/** @type {string} */ root, /** @type {string} */ slot) =>
+		JSON.parse(fs.readFileSync(path.join(root, "slots", slot, "profile", "User", "settings.json"), "utf8"))[
+			"workbench.colorCustomizations"
+		]["window.activeBorder"]
+	it("threads --color through to the profile and defaults to blue without it", () => {
+		const root = mkTmp()
+		execFileSync(process.execPath, [script, "prepare", "--root", root, "--slot", "A", "--org", "o", "--color", "orange"], {
+			stdio: "ignore",
+		})
+		execFileSync(process.execPath, [script, "prepare", "--root", root, "--slot", "B", "--org", "o"], { stdio: "ignore" })
+		expect(border(root, "A")).toBe(QE_PALETTE.orange)
+		expect(border(root, "B")).toBe(QE_DEFAULT_COLOR)
+	})
+	it("exits non-zero on an unknown colour", () => {
+		expect(() =>
+			execFileSync(
+				process.execPath,
+				[script, "prepare", "--root", mkTmp(), "--slot", "A", "--org", "o", "--color", "chartreuse"],
+				{ stdio: "ignore" },
+			),
+		).toThrow()
 	})
 })
 

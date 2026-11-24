@@ -77,6 +77,14 @@ target another platform, and the multi-gigabyte download stalls; a local build i
 bound to the SHA by construction (HEAD checked before and after) at the cost of a
 few minutes per run.
 
+### Host window colour
+
+Every QE host carries a coloured window border and title bar, blue by default, so a
+person never types into a driven window. The run asks once (four swatches plus a
+free-text box, the most `AskUserQuestion` allows) and an unknown colour name fails
+`prepare` instead of silently falling back, which would hide a typo until the window
+opened in the wrong colour.
+
 ### PR-state guard
 
 afv-qe assumes it is run on an open PR before merge and never reads `state`, `isDraft`
