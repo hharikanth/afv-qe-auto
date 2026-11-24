@@ -63,6 +63,12 @@ Step 6 rules, and refuses to produce a postable verdict while any item is pendin
 Rules in code cannot drift from the run the way recalled prose does, and result
 files on disk let a crashed run resume.
 
+The rendered body is afv-qe's Step 6 block verbatim and the renderer throws on any
+missing field, so the post can never drift from the template the gate and reviewers
+read. A `FAIL` is retested once after round 1, and the retest outcome replaces
+round 1 on the row (round 1 is kept only on the result file): a transient failure
+should not poison the verdict, at the cost of hiding flakiness from the post.
+
 ### PR-state guard
 
 afv-qe assumes it is run on an open PR before merge and never reads `state`, `isDraft`

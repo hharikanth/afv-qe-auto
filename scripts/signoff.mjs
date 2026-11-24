@@ -5,6 +5,7 @@
 //
 // Usage:
 //   signoff.mjs --results results.json --ctx ctx.json [--body /tmp/qe-body.md]   # prints {verdict, ready, reasons, pending}
+//   signoff.mjs --results results.json --retest-list yes                           # ids of round 1 FAILs still to retest
 import fs from "node:fs"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "./cdp.mjs"
@@ -50,7 +51,7 @@ export const corroborated = (r) => !!(r.evidence?.log || r.evidence?.trace || (r
  * @typedef {object} Ctx
  * @property {"PASS" | "FAIL"} [activation]
  * @property {boolean} [consoleClean]
- * @property {{ warnError?: number, warnErrorExplained?: boolean, started?: number, completed?: number, full?: boolean }} [logs]
+ * @property {{ warnError?: number, warnErrorExplained?: boolean, teardownFailures?: number, started?: number, completed?: number, full?: boolean }} [logs]
  * @property {{ model?: { fired: boolean, harnesses: string[] }, org?: { fired: boolean, orgs: string[] } }} [axes]
  */
 
@@ -110,40 +111,86 @@ export function verdict(results, ctx = {}) {
 
 const ICON = { pass: "✅ OK to approve", warn: "⚠️ approve with note", block: "❌ do not approve" }
 
-/** afv-qe Step 6 Manual-QE rows; a person-confirmed row is tagged so the sign-off never reads as unaided automation. @param {Result[]} results */
+/** Round 1 FAILs that have not been retested yet; PENDING-HUMAN is environmental or a person's call, never retested. @param {Result[]} results */
+export const retestCandidates = (results) => results.filter((r) => r.status === "FAIL" && !r.round1).map((r) => r.id)
+
+/** The retest outcome replaces round 1 on the row; round 1 stays on the result file for the audit trail, never in the post. @param {Result} first @param {Result} second @returns {Result} */
+export const applyRetest = (first, second) => ({
+	...second,
+	id: first.id,
+	round1: { status: first.status, observation: first.observation, evidence: first.evidence },
+})
+
+/** afv-qe Step 6 Manual-QE rows, verbatim shape. @param {Result[]} results */
 export function renderSurfaces(results) {
 	return results
 		.map((r) => {
-			const e = effective(r)
 			const ev = r.evidence ?? {}
 			const proof =
 				[ev.log, ev.trace, ev.screenshot && `screenshot ${ev.screenshot} (agent-inspected)`].filter(Boolean).join(" · ") || "none"
-			const tag = r.status === PENDING ? " [agent-observed, human-decided]" : ""
-			return `- [${e}] ${r.surface} — ${r.observation ?? ""} — evidence: ${proof}${tag}`
+			return `- [${effective(r)}] ${r.surface} — ${r.observation ?? ""} — evidence: ${proof}`
 		})
 		.join("\n")
 }
 
-/** @param {Result[]} results @param {Ctx & { head: string, title: string, pr: string, env?: string, automation?: string }} ctx */
+/** Every Step 6 line the lead must supply; the body refuses to render with any missing so it never drifts from afv-qe's template. */
+const REQUIRED_CTX = [
+	"head",
+	"title",
+	"pr",
+	"idealEnv",
+	"timeMin",
+	"activation",
+	"logs",
+	"beforeAfter",
+	"baselineSkipped",
+	"linkedWi",
+	"regressionGuard",
+	"coverage",
+	"environment",
+]
+
+const LOG_FIELDS = ["warnError", "teardownFailures", "started", "completed", "full"]
+
+/** @param {Ctx & Record<string, any>} ctx @returns {string[]} */
+export const missingCtx = (ctx) => [
+	...REQUIRED_CTX.filter((k) => ctx[k] === undefined || ctx[k] === ""),
+	...(typeof ctx.consoleClean === "boolean" ? [] : ["consoleClean"]),
+	...(ctx.coverage?.models && ctx.coverage?.orgs && ctx.coverage?.runtime ? [] : ["coverage.{models,orgs,runtime}"]),
+	...(LOG_FIELDS.every((k) => ctx.logs?.[k] !== undefined) ? [] : [`logs.{${LOG_FIELDS.join(",")}}`]),
+]
+
+const status = (/** @type {boolean} */ ok) => (ok ? "PASS" : "FAIL")
+
+/** afv-qe Step 6 Manual-QE block, line for line; throws on a missing field so a partial body never posts. @param {Result[]} results @param {Ctx & Record<string, any>} ctx */
 export function renderBody(results, ctx) {
+	const missing = missingCtx(ctx)
+	if (missing.length) throw new Error(`sign-off ctx is missing: ${[...new Set(missing)].join(", ")}`)
 	const v = verdict(results, ctx)
 	const line =
 		v.verdict === "undecided" || v.verdict === "invalid"
 			? "UNDECIDED — pending items"
 			: `${ICON[v.verdict]}${v.reasons.length ? `: ${v.reasons.join("; ")}` : ""}`
+	const l = ctx.logs
 	return [
-		`QE manual validation (automated, agent-driven on isolated dev hosts) — PR (item ${ctx.pr}) "${ctx.title}"`,
-		`VSIX built from head ${ctx.head}`,
-		ctx.automation ?? "",
+		`QE manual validation — PR (item ${ctx.pr}) "${ctx.title}"`,
+		`VSIX built from head ${ctx.head}  ·  Ideal env: ${ctx.idealEnv}  ·  Time: ~${ctx.timeMin} min`,
 		"",
 		"Risky surfaces tested:",
 		renderSurfaces(results),
 		"",
+		`Activation: [${ctx.activation}]   Console clean: [${status(ctx.consoleClean)}]`,
+		`Logs: ${l.warnError} WARN/ERROR · teardown-failure: ${l.teardownFailures || "none"} · turns: ${l.started}/${l.completed} · ${l.full ? "full" : "partial (logging enabled late)"}`,
+		`Before→after: ${ctx.beforeAfter}`,
+		`Baseline skipped?: ${ctx.baselineSkipped}`,
+		`Linked WI: ${ctx.linkedWi}`,
+		`Regression-guard: ${ctx.regressionGuard}`,
+		"",
 		`Verdict: ${line}`,
-		ctx.env ?? "",
-	]
-		.filter((x, i, a) => x !== "" || a[i - 1] !== "")
-		.join("\n")
+		"",
+		`Coverage — Model(s): ${ctx.coverage.models}  ·  Org(s): ${ctx.coverage.orgs}  ·  Runtime: ${ctx.coverage.runtime}`,
+		`Environment — ${ctx.environment}`,
+	].join("\n")
 }
 
 /** @param {string[]} argv */
@@ -151,6 +198,7 @@ function main(argv) {
 	const { flags } = parseArgs(argv)
 	const results = JSON.parse(fs.readFileSync(flags.results, "utf8"))
 	const ctx = flags.ctx ? JSON.parse(fs.readFileSync(flags.ctx, "utf8")) : {}
+	if (flags["retest-list"]) return console.log(JSON.stringify(retestCandidates(results)))
 	const v = verdict(results, ctx)
 	if (flags.body && v.ready) fs.writeFileSync(flags.body, `${renderBody(results, ctx)}\n`)
 	console.log(JSON.stringify(v, null, 2))

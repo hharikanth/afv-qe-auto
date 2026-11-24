@@ -58,12 +58,27 @@ export function buildLaunchArgs({ port, profile, extDir, workspace }) {
 	]
 }
 
+/** Dark yellow marks a QE-driven window so nobody types into it by mistake; the window border and the chrome edges all carry it. */
+export const QE_BORDER_COLOR = "#B8860B"
+
+/** @type {Record<string, string>} */
+export const QE_COLOR_CUSTOMIZATIONS = {
+	"window.activeBorder": QE_BORDER_COLOR,
+	"window.inactiveBorder": QE_BORDER_COLOR,
+	"titleBar.activeBackground": QE_BORDER_COLOR,
+	"titleBar.inactiveBackground": QE_BORDER_COLOR,
+	"titleBar.border": QE_BORDER_COLOR,
+	"statusBar.border": QE_BORDER_COLOR,
+	"activityBar.border": QE_BORDER_COLOR,
+}
+
 /** Profile `User/settings.json` for a QE slot; workspace trust stays enabled and is accepted through the UI. @param {{ orchestrate?: boolean, verify?: boolean }} o */
 export function buildSettings({ orchestrate = false, verify = false }) {
 	return {
 		"salesforce.einsteinForDevelopers.advanced.debugLogging": true,
 		"editor.accessibilitySupport": "on",
 		"security.workspace.trust.enabled": true,
+		"workbench.colorCustomizations": QE_COLOR_CUSTOMIZATIONS,
 		...(orchestrate && { "salesforce.einsteinForDevelopers.orchestrate.enabled": true }),
 		...(verify && { "salesforce.einsteinForDevelopers.orchestrate.verifyWithModel": true }),
 	}

@@ -1,7 +1,7 @@
 // @ts-check
 // Unit tests for signoff.mjs: the verdict rules from afv-qe Step 6 and the pending-until-a-person-decides contract.
 import { describe, expect, it } from "vitest"
-import { checkResults, effective, renderBody, verdict } from "../signoff.mjs"
+import { applyRetest, checkResults, effective, missingCtx, renderBody, retestCandidates, verdict } from "../signoff.mjs"
 
 /** @param {string} id @param {object} [extra] */
 const r = (id, extra = {}) => ({
@@ -64,11 +64,71 @@ describe("verdict", () => {
 	})
 })
 
+const ctxFull = {
+	head: "abc",
+	title: "t",
+	pr: "1",
+	idealEnv: "any",
+	timeMin: 12,
+	activation: "PASS",
+	consoleClean: true,
+	logs: { warnError: 0, teardownFailures: 0, started: 2, completed: 2, full: true },
+	beforeAfter: "turn failed -> succeeds",
+	baselineSkipped: "none — both applicable baselines run",
+	linkedWi: "none",
+	regressionGuard: "none — coverage adequate for what I exercised",
+	coverage: { models: "claude-x → claude", orgs: "sdb · entitled", runtime: "salesforce" },
+	environment: "VSIX 4.43.1 (darwin-arm64) sha256 abcdef123456 · code 1.100 · 15.1 arm64",
+}
+
 describe("renderBody", () => {
-	it("tags a person-decided item and states the automated origin", () => {
-		const body = renderBody([r("gate", { status: "PENDING-HUMAN", decision: "PASS" })], { head: "abc", title: "t", pr: "1" })
-		expect(body).toMatch(/automated, agent-driven/)
-		expect(body).toMatch(/\[PASS\] gate .*agent-observed, human-decided/)
+	it("renders afv-qe Step 6 line for line, with no automation wording or row tags", () => {
+		const body = renderBody([r("gate", { status: "PENDING-HUMAN", decision: "PASS" })], ctxFull)
+		const labels = body
+			.split("\n")
+			.filter(Boolean)
+			.map((l) => l.split(/[:—]/)[0].replace(/^- .*/, "- row"))
+		expect(labels).toEqual([
+			"QE manual validation ",
+			"VSIX built from head abc  ·  Ideal env",
+			"Risky surfaces tested",
+			"- row",
+			"Activation",
+			"Logs",
+			"Before→after",
+			"Baseline skipped?",
+			"Linked WI",
+			"Regression-guard",
+			"Verdict",
+			"Coverage ",
+			"Environment ",
+		])
+		expect(body).not.toMatch(/automated|agent-driven|agent-observed/)
 		expect(body).toMatch(/Verdict: ✅ OK to approve/)
+		expect(body).toMatch(/Logs: 0 WARN\/ERROR · teardown-failure: none · turns: 2\/2 · full/)
+	})
+	it("refuses to render when any Step 6 field is missing", () => {
+		const { linkedWi: _w, ...rest } = ctxFull
+		expect(() => renderBody([r("a")], rest)).toThrow(/linkedWi/)
+		expect(missingCtx({ ...ctxFull, coverage: { models: "m" } })).toContain("coverage.{models,orgs,runtime}")
+		expect(missingCtx({ ...ctxFull, consoleClean: undefined })).toContain("consoleClean")
+	})
+})
+
+describe("retest", () => {
+	it("lists only round 1 FAILs that were not retested, never pending or passing items", () => {
+		const rs = [
+			r("a", { status: "FAIL" }),
+			r("b"),
+			r("c", { status: "PENDING-HUMAN" }),
+			r("d", { status: "FAIL", round1: { status: "FAIL" } }),
+		]
+		expect(retestCandidates(rs)).toEqual(["a"])
+	})
+	it("lets the retest outcome replace round 1 while keeping round 1 for the audit trail", () => {
+		const first = r("a", { status: "FAIL", observation: "boom" })
+		const merged = applyRetest(first, r("a", { observation: "ok" }))
+		expect(merged).toMatchObject({ status: "PASS", observation: "ok", round1: { status: "FAIL", observation: "boom" } })
+		expect(retestCandidates([merged])).toEqual([])
 	})
 })

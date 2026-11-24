@@ -25,6 +25,7 @@ surface, stop here and follow afv-qe's non-VSIX track.
 
 - **CDP and files only.** No `osascript`, CGEvent, cliclick or computer-use: they share the human's mouse and keyboard. Never touch a VS Code you did not launch.
 - **Isolation per host:** own `--user-data-dir`, port, project dir, workspace file, log dir. Never reuse the user's profile or extensions dir.
+- **Every host window is dark-yellow bordered** (`#B8860B`: window border plus title bar) so a person never types into a QE-driven window by mistake; `hosts.mjs prepare` writes it into the slot's `settings.json`, so no host launches without it.
 - **Approval allowlist** (auto-click allowed): Approve on the `qe-smoke.txt` write probe, Deny on the `echo "qe deny test"` probe, the setup prompt when its command text is exactly `npm --version` or `npm ci --ignore-scripts`, **plus whatever the user grants in Step 0** (the grant list is recorded in `{RUN}/grants.json` and is the only widening). Read the command text before every click and match it against the allowlist and grants; a prompt that matches neither is never clicked.
 - **Unmatched prompts and deploy / org-write / consent prompts:** do not click. Stop the task without answering, screenshot the prompt, record the text, mark the scenario `PENDING-HUMAN`, and re-queue it onto the human host (`plan.mjs defer`); there it replays to the prompt and leaves it open for the user. Unattended mode never waits at a prompt and never abandons the other scenarios.
 - **The agent never writes `NOT TESTED` or `INCONCLUSIVE`.** Only `PASS`, `FAIL` or `PENDING-HUMAN`; the two softer statuses exist solely as the user's decision on a pending item (Step G). `signoff.mjs` rejects any other agent status.
@@ -129,6 +130,8 @@ Spawn **one worker subagent per host** with a self-contained brief: port, slot d
 
 Stopping a task whose setup prompt is open retires the prompt and cancels the plan; use Resume afterwards, and report it.
 
+**Round 2 — retest every `FAIL`, once, after round 1 settles.** When every scenario has a result (each worker queue and the pool empty), the lead runs `signoff.mjs --results <(jq -s . {RUN}/results/*.json) --retest-list yes` and re-queues each listed id onto the host that ran it, in a **fresh session** (reload the window, re-mark the log), from its first step, with the same assertions. Only `FAIL` is retested; `PENDING-HUMAN` is environmental or a person's call and is never retried. The retest is one attempt, not a loop, and counts against no round 1 budget. The retest outcome **replaces** round 1 on the row: the worker writes the new result file, then the lead merges with `applyRetest` so round 1 survives in `round1` for the audit trail but never appears in the post. A scenario that fails again is a confirmed `FAIL`. A scenario that has `round1` set is never listed again, so the loop cannot repeat.
+
 ## Step F — Cross-check and merge evidence
 
 Back on the lead: snapshot each host's `afv.log` to `{RUN}/evidence/log-after-<slot>`, run `cdp.mjs host-errors` for each slot (the unattended "console clean" check; record `consoleClean`), then run **afv-qe Step 5** (WARN/ERROR counts, turn started/completed parity, before->after diff against `log-before`, the WI symptom "gone" assertion). Keep afv-qe's rule that an unreproduced baseline is `INCONCLUSIVE`, never "the fix does nothing".
@@ -138,7 +141,7 @@ Back on the lead: snapshot each host's `afv.log` to `{RUN}/evidence/log-after-<s
 Nothing interrupts the run. After every scenario settles, list **once** (one message, one `AskUserQuestion` where it fits) only what the agent could not settle, all of it in the **human host** window (say its port and slot):
 
 1. **Must decide** — every `PENDING-HUMAN` item: the consent prompt text and screenshot (the scenario is already replayed to that prompt on the human host, so the user clicks there), an environmental budget that ran out, a surface the agent could not drive, an org or OS the run could not supply ("provide an org of this shape, or decline"). Record the user's answer as `decision` in `{RUN}/results/<id>.json`: `PASS`, `FAIL`, `NOT TESTED` or `INCONCLUSIVE`. Only the user's answer may produce the last two.
-2. **Optional review** — every `humanVerify` item the agent already scored from its own screenshots, with the paths. A reviewer disagreeing flips it to `FAIL` with `decision`; staying silent keeps the agent's verdict, labeled `agent-observed`.
+2. **Optional review** — every `humanVerify` item the agent already scored from its own screenshots, with the paths. A reviewer disagreeing flips it to `FAIL` with `decision`; staying silent keeps the agent's verdict.
 3. **GUS write-back** — the `gus-qe-signoff.mjs` preview, only on a `pass`/`warn` verdict (afv-qe's rule; never auto-confirmed).
 
 Only the human host stays open; every other host is already down. When the user finishes (or declines the batch), tear it down too.
@@ -151,10 +154,10 @@ Run `hosts.mjs teardown --root {RUN} --keep <the human host slot, if any>` on ev
 
 **Dry run (`--dry-run`, the user says "dry run", or Step 0 found the PR merged or closed):** stop after drafting the verdict and body to `/tmp/qe-body.md` and `/tmp/qe-signoff.md`; do **not** run `gh pr comment`, the status poll, or the GUS write-back, and state "dry run — nothing posted". Posting requires the user to lift the dry run.
 
-1. Write `{RUN}/ctx.json` (`activation`, `consoleClean`, `logs`, `axes`, `head`, `title`, `pr`, `env`, and an `automation` line: hosts with ports, org and model id per host, scenarios per host, retries consumed, org switches). Run `node .claude/skills/afv-qe-auto/scripts/signoff.mjs --results <(jq -s . {RUN}/results/*.json) --ctx {RUN}/ctx.json --body /tmp/qe-body.md`.
+1. Write `{RUN}/ctx.json` with every field of afv-qe's Step 6 Manual-QE block: `head`, `title`, `pr`, `idealEnv`, `timeMin`, `activation` (`PASS`|`FAIL`), `consoleClean` (boolean), `logs` (`warnError`, `teardownFailures`, `started`, `completed`, `full`), `beforeAfter`, `baselineSkipped`, `linkedWi`, `regressionGuard`, `coverage` (`models`, `orgs`, `runtime`), `environment` (the one-line string from afv-qe Step 6's command), plus `axes` for the verdict rules. Run `node .claude/skills/afv-qe-auto/scripts/signoff.mjs --results <(jq -s . {RUN}/results/*.json) --ctx {RUN}/ctx.json --body /tmp/qe-body.md`. `signoff.mjs` renders **afv-qe Step 6 line for line** and refuses (non-zero, no body) when any field is missing, so the post cannot drift from the template.
 2. **`undecided` (exit 2)** means pending items remain: do not post. Hold the draft, say what is waiting, and finish Step G first. A run the user walked away from ends here with the draft and the pending list; it never posts a guessed verdict.
-3. On `pass`/`warn`/`block`, hand `/tmp/qe-body.md` to **afv-qe Step 7 unchanged**: the fail-closed marker build for `/tmp/qe-tested-head`, auto-post (afv-qe does not ask first), then the gate poll. Fill the remaining Step 6 lines (Activation, Logs, Before→after, Baseline skipped?, Linked WI, Regression-guard, Coverage, Environment) from afv-qe's own commands; `signoff.mjs` owns only the verdict and the surface rows.
-4. The post says "automated, agent-driven" and tags every user-decided row `agent-observed, human-decided`. Dev-host runs are never described as "manual QE by a human".
+3. On `pass`/`warn`/`block`, hand `/tmp/qe-body.md` to **afv-qe Step 7 unchanged**: the fail-closed marker build for `/tmp/qe-tested-head`, auto-post (afv-qe does not ask first), then the gate poll.
+4. The posted body is **exactly** afv-qe's Step 6 shape: no added header wording, no automation line, no per-row tags. Run details (hosts, ports, retries, org switches) live in `{RUN}/evidence/` and the local report, not in the comment.
 
 ## Known fixture traps
 

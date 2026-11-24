@@ -13,6 +13,7 @@ import {
 	isOurProcess,
 	isUnderRoot,
 	prepareSlot,
+	QE_BORDER_COLOR,
 	slotPaths,
 } from "../hosts.mjs"
 
@@ -62,6 +63,17 @@ describe("buildSettings", () => {
 		const full = buildSettings({ orchestrate: true, verify: true })
 		expect(full["salesforce.einsteinForDevelopers.orchestrate.enabled"]).toBe(true)
 		expect(full["salesforce.einsteinForDevelopers.orchestrate.verifyWithModel"]).toBe(true)
+	})
+})
+
+describe("QE window border", () => {
+	it("paints the window border dark yellow whatever flags a slot runs with", () => {
+		for (const o of [{}, { orchestrate: true, verify: true }]) {
+			const colors = buildSettings(o)["workbench.colorCustomizations"]
+			expect(colors["window.activeBorder"]).toBe(QE_BORDER_COLOR)
+			expect(colors["window.inactiveBorder"]).toBe(QE_BORDER_COLOR)
+		}
+		expect(QE_BORDER_COLOR).toBe("#B8860B")
 	})
 })
 
