@@ -69,6 +69,14 @@ read. A `FAIL` is retested once after round 1, and the retest outcome replaces
 round 1 on the row (round 1 is kept only on the result file): a transient failure
 should not poison the verdict, at the cost of hiding flakiness from the post.
 
+### Local VSIX build
+
+The VSIX is always built locally for the host's platform from a detached worktree
+pinned to the tested head, never downloaded. A CI artifact can lag a newer push or
+target another platform, and the multi-gigabyte download stalls; a local build is
+bound to the SHA by construction (HEAD checked before and after) at the cost of a
+few minutes per run.
+
 ### PR-state guard
 
 afv-qe assumes it is run on an open PR before merge and never reads `state`, `isDraft`

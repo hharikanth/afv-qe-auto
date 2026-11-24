@@ -40,6 +40,7 @@ surface, stop here and follow afv-qe's non-VSIX track.
 | Script | Purpose |
 |---|---|
 | `pr-state.mjs` | `check --pr N`: flags a merged, closed, draft or already-signed-off-at-this-head PR (exit 3); pure `assess`, tested |
+| `build-vsix.mjs` | `build --sha S --root R`: local VSIX for this host's platform from a detached worktree at the tested head, with provenance; `cleanup` removes the worktree; pure helpers tested |
 | `permissions.mjs` | `check` (deny rules that block the run + machine probes: tools, `gh` login, run root, CDP ports); read-only, tested |
 | `plan.mjs` | `preflight`, `summary` (counts + time per host count), `slots`, `validate` (scenario/coverage gate), `plan` (placement + the single human host), `defer` (re-queue onto the human host); pure, tested |
 | `hosts.mjs` | `prepare`, `launch`, `status`, `teardown` (pid-checked, root-confined) |
@@ -58,7 +59,7 @@ Ask only about what is genuinely undecided or blocked; never ask about access th
 
 ## Step A — Identify scenarios (afv-qe Step 0, unchanged)
 
-Run afv-qe **Step 0 in full**: blast-radius analyzer, `developerChecks[]`, the reconcile against the PR's `QE Checklist`, linked-WI repro, runbook grounding, coverage hints, and the fired `model`/`org`/`deps` dimensions. Developer checks (`skill-eval`, `system-eval`) run exactly as afv-qe says; they need no host.
+Run afv-qe **Step 0 in full, except its background VSIX download** (the `gh run download` of `vsix-pr{PR}` is skipped; Step D builds the VSIX locally): blast-radius analyzer, `developerChecks[]`, the reconcile against the PR's `QE Checklist`, linked-WI repro, runbook grounding, coverage hints, and the fired `model`/`org`/`deps` dimensions. Developer checks (`skill-eval`, `system-eval`) run exactly as afv-qe says; they need no host.
 
 Output of this step is afv-qe's reconciled scenario list. Do not add or drop items here.
 
@@ -98,8 +99,8 @@ Placement rules (implemented in `plan.mjs`): **every human-bound scenario (`last
 
 ## Step D — Provision
 
-1. **Build, head-pinned.** Reuse afv-qe's artifact download (Step 0 background download / Step 2 block) for `vsix-pr{PR}` at `/tmp/qe-tested-head`, extracting into `{RUN}/vsix`. No matching artifact -> afv-qe's local `pnpm vsix:all` fallback from a detached worktree at the tested head. Never smoke a stale artifact.
-2. **Install once** into the shared dir. The VSIX declares `extensionDependencies` (read them with `unzip -p "$VSIX" extension/package.json`; do not hardcode them), and a fresh dir has none, so AFV would never activate. Install each dependency from the Marketplace first, then the VSIX: `code --extensions-dir {RUN}/ext --install-extension <dep>` per dependency, then `code --extensions-dir {RUN}/ext --install-extension "$VSIX" --force`. Also install the Salesforce Extension Pack (`salesforce.salesforcedx-vscode`): the setup gate's first step stays "Not ready" without it. This never touches the user's own extensions. A teardown with no `--keep` deletes `ext/` and `vsix/`, so a later run reinstalls.
+1. **Build locally, head-pinned. Never download a CI artifact.** Write the tested head to `/tmp/qe-tested-head`, then run `node .claude/skills/afv-qe-auto/scripts/build-vsix.mjs build --sha $(cat /tmp/qe-tested-head) --root {RUN}` from the repo (add `--ref refs/pull/{PR}/head` for a fork PR). It fetches the SHA, creates a detached worktree at `{RUN}/build/checkout`, verifies `HEAD` equals the SHA before and after the build, runs `pnpm install --frozen-lockfile` and `pnpm vsix` (this host's platform only, not `vsix:all`), requires exactly one VSIX named for this host's target, and copies it to `{RUN}/vsix/` with a `PROVENANCE.json` (sha, target, sha256). A non-zero exit means no VSIX: stop and report; never fall back to a downloaded artifact. A local build is reported as `(local build)` in the Environment line, as afv-qe does for its own fallback.
+2. **Install once** into the shared dir. The VSIX declares `extensionDependencies` (read them with `unzip -p "$VSIX" extension/package.json`; do not hardcode them), and a fresh dir has none, so AFV would never activate. Install each dependency from the Marketplace first, then the VSIX: `code --extensions-dir {RUN}/ext --install-extension <dep>` per dependency, then `code --extensions-dir {RUN}/ext --install-extension "$VSIX" --force`. Also install the Salesforce Extension Pack (`salesforce.salesforcedx-vscode`): the setup gate's first step stays "Not ready" without it. This never touches the user's own extensions. A teardown with no `--keep` deletes `ext/` and `vsix/`, so a later run rebuilds and reinstalls.
 3. **Baseline pass, once, before the PR hosts** (only if some scenario has `baseline: true`): install the released Marketplace build into a *separate* `{RUN}/ext-base`, prepare/launch one throwaway slot on it, run only the baseline scenarios sequentially, snapshot `afv.log` to `{RUN}/evidence/log-before`, tear that host down. It never occupies a PR host slot. A second baseline pass is needed only if two baseline scenarios need different orgs or models.
 4. **Org preflight, per org, before launching** (no prompts): `sf org display --target-org <alias> --json` must show a connected org (print status only). An org lacking the AFV entitlement gets the recipe if Step 0 granted (c); a fired `org` dimension with fewer than 2 reachable orgs gets a provisioned scratch if Step 0 granted (d). Whatever still cannot be satisfied becomes a `PENDING-HUMAN` item ("org needed: <shape>"), not `NOT TESTED`; the user supplies or declines it in Step G.
 5. **Per slot:** `hosts.mjs prepare --root {RUN} --slot A --org <alias> [--npm] [--orchestrate] [--verify]`, then `hosts.mjs launch --root {RUN} --slot A --port 933N --ext-dir {RUN}/ext`. Ports are `9333+index`. Prepare/launch slots in parallel.
@@ -148,7 +149,7 @@ Only the human host stays open; every other host is already down. When the user 
 
 ## Step H — Teardown (always)
 
-Run `hosts.mjs teardown --root {RUN} --keep <the human host slot, if any>` on every exit path: success, failure, abort, wall-clock expiry. It kills only pids whose command line still names that slot's profile, deletes only paths strictly under `{RUN}`, and leaves `evidence/`. After the Step G answers, run it again with no `--keep`. If teardown reports a process that would not die, tell the user its port and pid instead of force-killing anything else.
+Run `build-vsix.mjs cleanup --root {RUN}` to remove the build worktree, then `hosts.mjs teardown --root {RUN} --keep <the human host slot, if any>` on every exit path: success, failure, abort, wall-clock expiry. It kills only pids whose command line still names that slot's profile, deletes only paths strictly under `{RUN}`, and leaves `evidence/`. After the Step G answers, run it again with no `--keep`. If teardown reports a process that would not die, tell the user its port and pid instead of force-killing anything else.
 
 ## Step I — Sign-off
 
