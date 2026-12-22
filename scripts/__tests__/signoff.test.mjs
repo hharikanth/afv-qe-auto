@@ -1,7 +1,19 @@
 // @ts-check
 // Unit tests for signoff.mjs: the verdict rules from afv-qe Step 6 and the pending-until-a-person-decides contract.
 import { describe, expect, it } from "vitest"
-import { applyRetest, checkResults, effective, missingCtx, renderBody, retestCandidates, verdict } from "../signoff.mjs"
+import {
+	applyRetest,
+	checkResults,
+	effective,
+	formatPending,
+	missingCtx,
+	PENDING_REASONS,
+	pendingByCause,
+	renderBody,
+	renderSurfaces,
+	retestCandidates,
+	verdict,
+} from "../signoff.mjs"
 
 /** @param {string} id @param {object} [extra] */
 const r = (id, extra = {}) => ({
@@ -20,7 +32,43 @@ describe("checkResults", () => {
 	})
 	it("rejects a decision on a non-pending result or an unknown decision", () => {
 		expect(checkResults([r("a", { decision: "PASS" })])[0]).toMatch(/non-pending/)
-		expect(checkResults([r("a", { status: "PENDING-HUMAN", decision: "MAYBE" })])[0]).toMatch(/not one of/)
+		expect(checkResults([r("a", { status: "PENDING-HUMAN", pendingReason: "consent-prompt", decision: "MAYBE" })])[0]).toMatch(/not one of/)
+	})
+})
+
+describe("pendingReason", () => {
+	it("rejects a PENDING-HUMAN with no pendingReason or an unknown one", () => {
+		const { pendingReason: _p, ...bare } = r("a", { status: "PENDING-HUMAN", pendingReason: "x" })
+		expect(checkResults([bare])[0]).toMatch(/needs a pendingReason/)
+		expect(checkResults([r("a", { status: "PENDING-HUMAN", pendingReason: "" })])).toHaveLength(1)
+		expect(checkResults([r("a", { status: "PENDING-HUMAN", pendingReason: "bored" })])[0]).toMatch(/consent-prompt/)
+		expect(verdict([bare]).verdict).toBe("invalid")
+	})
+	it("accepts every listed reason and keeps the list single-sourced", () => {
+		for (const pendingReason of PENDING_REASONS) expect(checkResults([r("a", { status: "PENDING-HUMAN", pendingReason })])).toEqual([])
+		expect(PENDING_REASONS).toEqual(
+			expect.arrayContaining(["consent-prompt", "native-dialog", "rate-limit", "transient-llm", "driver-gap", "org-needed", "time-budget"]),
+		)
+	})
+	it("groups pending items by cause and drops decided ones", () => {
+		const rs = [
+			r("a", { status: "PENDING-HUMAN", pendingReason: "native-dialog" }),
+			r("b", { status: "PENDING-HUMAN", pendingReason: "consent-prompt" }),
+			r("c", { status: "PENDING-HUMAN", pendingReason: "native-dialog" }),
+			r("d", { status: "PENDING-HUMAN", pendingReason: "rate-limit", decision: "PASS" }),
+		]
+		expect(pendingByCause(rs)).toEqual({ "native-dialog": ["a", "c"], "consent-prompt": ["b"] })
+		expect(verdict(rs).pendingByCause).toEqual(pendingByCause(rs))
+		expect(formatPending(pendingByCause(rs))).toBe("native OS dialog (native-dialog): a, c; consent prompt (consent-prompt): b")
+	})
+	it("names the causes on the undecided verdict line", () => {
+		const body = renderBody([r("a", { status: "PENDING-HUMAN", pendingReason: "native-dialog" })], ctxFull)
+		expect(body).toMatch(/Verdict: UNDECIDED — pending items — native OS dialog \(native-dialog\): a/)
+	})
+	it("carries the cause into the body where a pending item is listed", () => {
+		const row = renderSurfaces([r("a", { status: "PENDING-HUMAN", pendingReason: "driver-gap" })])
+		expect(row).toMatch(/\[PENDING-HUMAN\].* — pending: driver-gap — evidence/)
+		expect(renderSurfaces([r("a", { status: "PENDING-HUMAN", pendingReason: "driver-gap", decision: "PASS" })])).not.toMatch(/pending:/)
 	})
 })
 
@@ -33,14 +81,14 @@ describe("verdict", () => {
 		expect(verdict([r("a", { status: "FAIL" })]).verdict).toBe("warn")
 	})
 	it("is undecided, never postable, while any item awaits a person", () => {
-		const v = verdict([r("a"), r("g", { status: "PENDING-HUMAN" })])
+		const v = verdict([r("a"), r("g", { status: "PENDING-HUMAN", pendingReason: "consent-prompt" })])
 		expect(v).toMatchObject({ verdict: "undecided", ready: false, pending: ["g"], provisional: "pass" })
 	})
 	it("takes a person's decision: PASS clears it, NOT TESTED downgrades to warn, FAIL on HIGH blocks", () => {
-		expect(verdict([r("g", { status: "PENDING-HUMAN", decision: "PASS" })]).verdict).toBe("pass")
-		expect(verdict([r("g", { status: "PENDING-HUMAN", decision: "NOT TESTED" })]).verdict).toBe("warn")
-		expect(verdict([r("g", { risk: "HIGH", status: "PENDING-HUMAN", decision: "FAIL" })]).verdict).toBe("block")
-		expect(effective(r("g", { status: "PENDING-HUMAN" }))).toBe("PENDING-HUMAN")
+		expect(verdict([r("g", { status: "PENDING-HUMAN", pendingReason: "consent-prompt", decision: "PASS" })]).verdict).toBe("pass")
+		expect(verdict([r("g", { status: "PENDING-HUMAN", pendingReason: "consent-prompt", decision: "NOT TESTED" })]).verdict).toBe("warn")
+		expect(verdict([r("g", { risk: "HIGH", status: "PENDING-HUMAN", pendingReason: "consent-prompt", decision: "FAIL" })]).verdict).toBe("block")
+		expect(effective(r("g", { status: "PENDING-HUMAN", pendingReason: "consent-prompt" }))).toBe("PENDING-HUMAN")
 	})
 	it("warns on a PASS with no log, but accepts an inspected screenshot for a visual surface", () => {
 		expect(verdict([r("a", { evidence: {} })]).verdict).toBe("warn")
@@ -83,7 +131,7 @@ const ctxFull = {
 
 describe("renderBody", () => {
 	it("renders afv-qe Step 6 line for line, with no automation wording or row tags", () => {
-		const body = renderBody([r("gate", { status: "PENDING-HUMAN", decision: "PASS" })], ctxFull)
+		const body = renderBody([r("gate", { status: "PENDING-HUMAN", pendingReason: "consent-prompt", decision: "PASS" })], ctxFull)
 		const labels = body
 			.split("\n")
 			.filter(Boolean)
@@ -120,7 +168,7 @@ describe("retest", () => {
 		const rs = [
 			r("a", { status: "FAIL" }),
 			r("b"),
-			r("c", { status: "PENDING-HUMAN" }),
+			r("c", { status: "PENDING-HUMAN", pendingReason: "consent-prompt" }),
 			r("d", { status: "FAIL", round1: { status: "FAIL" } }),
 		]
 		expect(retestCandidates(rs)).toEqual(["a"])

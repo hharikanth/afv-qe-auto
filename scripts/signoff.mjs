@@ -15,12 +15,25 @@ export const AGENT_STATUSES = ["PASS", "FAIL", "PENDING-HUMAN"]
 export const HUMAN_DECISIONS = ["PASS", "FAIL", "NOT TESTED", "INCONCLUSIVE"]
 const PENDING = "PENDING-HUMAN"
 
+/** Why an item awaits a person; tooling gaps (native-dialog, driver-gap) stay distinct from real consent prompts. */
+export const PENDING_REASON = /** @type {const} */ ({
+	"consent-prompt": "consent prompt",
+	"native-dialog": "native OS dialog",
+	"rate-limit": "rate limit",
+	"transient-llm": "transient LLM error",
+	"driver-gap": "UI the agent cannot drive",
+	"org-needed": "org needed",
+	"time-budget": "time budget exhausted",
+})
+export const PENDING_REASONS = Object.keys(PENDING_REASON)
+
 /**
  * @typedef {object} Result
  * @property {string} id
  * @property {string} surface
  * @property {"HIGH" | "MED" | "LOW"} risk
  * @property {string} status one of AGENT_STATUSES
+ * @property {string} [pendingReason] required on PENDING-HUMAN; one of PENDING_REASONS
  * @property {string} [decision] a person's call on a PENDING-HUMAN item; one of HUMAN_DECISIONS
  * @property {string} [observation]
  * @property {{ log?: string, trace?: string, screenshot?: string }} [evidence]
@@ -30,19 +43,35 @@ const PENDING = "PENDING-HUMAN"
 /** The status that counts: a person's decision replaces PENDING-HUMAN, nothing else. @param {Result} r */
 export const effective = (r) => (r.status === PENDING ? (r.decision ?? PENDING) : r.status)
 
-/** Schema gate: reject an agent-written NOT TESTED / INCONCLUSIVE and a decision on a non-pending item. @param {Result[]} results */
+/** Schema gate: reject an agent-written NOT TESTED / INCONCLUSIVE, a decision on a non-pending item and a pending item with no valid cause. @param {Result[]} results */
 export function checkResults(results) {
 	/** @type {string[]} */
 	const errors = []
 	for (const r of results) {
 		if (!AGENT_STATUSES.includes(r.status))
 			errors.push(`${r.id}: status "${r.status}" not allowed; only a person may decide NOT TESTED / INCONCLUSIVE`)
+		if (r.status === PENDING && !PENDING_REASONS.includes(String(r.pendingReason)))
+			errors.push(`${r.id}: PENDING-HUMAN needs a pendingReason, one of ${PENDING_REASONS.join("|")}`)
 		if (r.decision !== undefined && r.status !== PENDING) errors.push(`${r.id}: decision set on a non-pending result`)
 		if (r.decision !== undefined && !HUMAN_DECISIONS.includes(r.decision))
 			errors.push(`${r.id}: decision "${r.decision}" not one of ${HUMAN_DECISIONS.join("|")}`)
 	}
 	return errors
 }
+
+/** Items still awaiting a person, grouped by cause. @param {Result[]} results @returns {Record<string, string[]>} */
+export function pendingByCause(results) {
+	/** @type {Record<string, string[]>} */
+	const groups = {}
+	for (const r of results.filter((x) => effective(x) === PENDING)) (groups[String(r.pendingReason)] ??= []).push(r.id)
+	return groups
+}
+
+/** One line per cause for the Step G batch and the undecided verdict. @param {Record<string, string[]>} groups */
+export const formatPending = (groups) =>
+	Object.entries(groups)
+		.map(([cause, ids]) => `${PENDING_REASON[/** @type {keyof typeof PENDING_REASON} */ (cause)] ?? cause} (${cause}): ${ids.join(", ")}`)
+		.join("; ")
 
 /** A PASS the log does not corroborate is warn at best; a visual surface may lean on an inspected screenshot instead. @param {Result} r */
 export const corroborated = (r) => !!(r.evidence?.log || r.evidence?.trace || (r.visual && r.evidence?.screenshot))
@@ -94,7 +123,7 @@ function classify(block, warn) {
 /** @param {Result[]} results @param {Ctx} [ctx] */
 export function verdict(results, ctx = {}) {
 	const errors = checkResults(results)
-	if (errors.length) return { verdict: /** @type {const} */ ("invalid"), ready: false, reasons: errors, pending: [] }
+	if (errors.length) return { verdict: /** @type {const} */ ("invalid"), ready: false, reasons: errors, pending: [], pendingByCause: {} }
 	const pending = results.filter((r) => effective(r) === PENDING).map((r) => r.id)
 	const found = surfaceReasons(results)
 	if (ctx.activation === "FAIL") found.block.unshift("activation failed")
@@ -105,6 +134,7 @@ export function verdict(results, ctx = {}) {
 		ready: pending.length === 0,
 		reasons: [...found.block, ...found.warn],
 		pending,
+		pendingByCause: pendingByCause(results),
 		provisional,
 	}
 }
@@ -128,7 +158,8 @@ export function renderSurfaces(results) {
 			const ev = r.evidence ?? {}
 			const proof =
 				[ev.log, ev.trace, ev.screenshot && `screenshot ${ev.screenshot} (agent-inspected)`].filter(Boolean).join(" · ") || "none"
-			return `- [${effective(r)}] ${r.surface} — ${r.observation ?? ""} — evidence: ${proof}`
+			const cause = effective(r) === PENDING ? ` — pending: ${r.pendingReason}` : ""
+				return `- [${effective(r)}] ${r.surface} — ${r.observation ?? ""}${cause} — evidence: ${proof}`
 		})
 		.join("\n")
 }
@@ -169,7 +200,7 @@ export function renderBody(results, ctx) {
 	const v = verdict(results, ctx)
 	const line =
 		v.verdict === "undecided" || v.verdict === "invalid"
-			? "UNDECIDED — pending items"
+			? `UNDECIDED — pending items${Object.keys(v.pendingByCause).length ? ` — ${formatPending(v.pendingByCause)}` : ""}`
 			: `${ICON[v.verdict]}${v.reasons.length ? `: ${v.reasons.join("; ")}` : ""}`
 	const l = ctx.logs
 	return [
