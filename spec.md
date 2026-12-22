@@ -137,6 +137,13 @@ did not provision.
   the report instead of pre-asked.
 - **Same-org hosts use different model families:** spreads provider-side rate
   pressure and doubles as the model-axis coverage.
+- **Model-scoped rate limit falls back to another family on the same org:** a 429
+  scoped to one model says nothing about the org, so switching family keeps the
+  scenario automated without an org switch, which stays never silent. Cost: the
+  scenario's model coverage shifts, so the switch is recorded in the observation.
+- **Every pending item carries a `pendingReason`:** a fixed enum lets the end-of-run
+  batch separate tooling gaps (`native-dialog`, `driver-gap`) from real consent
+  prompts, at the cost of the worker classifying each give-up.
 
 ## Gotchas & Constraints
 
@@ -151,6 +158,10 @@ did not provision.
   collide with the user's own session.
 
 ## Deferred
+
+- Native OS dialogs (e.g. the Export Conversation save dialog) cannot be driven over
+  CDP, so such scenarios compile as `last: true` on the human host (SKILL.md Step B).
+  Pickup: a product-side test hook or a pre-answer setting that bypasses the dialog.
 
 - Replacing the per-host worker subagents with a single scripted runner once the
   scenario step vocabulary stabilizes. Pickup: when most steps in real runs are
