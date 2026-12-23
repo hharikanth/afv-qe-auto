@@ -12,7 +12,11 @@ import {
 	renderBody,
 	renderSurfaces,
 	retestCandidates,
+	validateBody,
 	verdict,
+	NARRATIVE_PHRASES,
+	FIELD_CAPS,
+	evidenceRef,
 } from "../signoff.mjs"
 
 /** @param {string} id @param {object} [extra] */
@@ -21,6 +25,7 @@ const r = (id, extra = {}) => ({
 	surface: id,
 	risk: "MED",
 	status: "PASS",
+	observation: "ok",
 	evidence: { log: "evt=turn.completed" },
 	...extra,
 })
@@ -113,7 +118,7 @@ describe("verdict", () => {
 })
 
 const ctxFull = {
-	head: "abc",
+	head: "abcdef1",
 	title: "t",
 	pr: "1",
 	idealEnv: "any",
@@ -138,7 +143,7 @@ describe("renderBody", () => {
 			.map((l) => l.split(/[:—]/)[0].replace(/^- .*/, "- row"))
 		expect(labels).toEqual([
 			"QE manual validation ",
-			"VSIX built from head abc  ·  Ideal env",
+			"VSIX built from head abcdef1  ·  Ideal env",
 			"Risky surfaces tested",
 			"- row",
 			"Activation",
@@ -178,5 +183,52 @@ describe("retest", () => {
 		const merged = applyRetest(first, r("a", { observation: "ok" }))
 		expect(merged).toMatchObject({ status: "PASS", observation: "ok", round1: { status: "FAIL", observation: "boom" } })
 		expect(retestCandidates([merged])).toEqual([])
+	})
+})
+
+describe("validateBody", () => {
+	const good = () => renderBody([r("a"), r("b", { status: "FAIL" })], ctxFull)
+	/** @param {string} from @param {string} to */
+	const edit = (from, to) => good().replace(from, to)
+	it("accepts what renderBody emits, with the release-scope header", () => {
+		expect(validateBody(good())).toEqual([])
+		expect(validateBody(edit(/^.*\n/.exec(good())[0], "QE stable-cut validation — cut v4.42.0→4.43.0\n"))).toEqual([])
+	})
+	it("rejects an extra line, a header and a missing line, naming the line", () => {
+		expect(validateBody(`${good()}\nnote`)[0]).toMatch(/line 19: unexpected extra line/)
+		expect(validateBody(`## AFV-QE sign-off\n${good()}`)[0]).toMatch(/line 1: expected header/)
+		expect(validateBody(edit(/Baseline skipped\?:.*\n/.exec(good())[0], "")).join("\n")).toMatch(/expected baseline/)
+	})
+	it("rejects a row with a tag beyond the leading status", () => {
+		expect(validateBody(edit("evidence: evt=turn.completed", "evidence: evt=turn.completed [claude ✅]")).join()).toMatch(/\[\.\.\.\] tag/)
+	})
+	it("rejects /tmp paths, decisionNote and narrative phrases in a row", () => {
+		for (const bad of ["/tmp/x.png", "/private/tmp/x", "decisionNote", ...NARRATIVE_PHRASES])
+			expect(validateBody(edit("evt=turn.completed", `evt=${bad}`)).join(), bad).toMatch(/not allowed here/)
+	})
+	it("allows narrative phrases only inside the approve-with-note clause", () => {
+		const warn = good().replace(/^Verdict: .*$/m, "Verdict: ⚠️ approve with note: re-scored after round 1 per user's direction; not re-tested")
+		expect(validateBody(warn)).toEqual([])
+		expect(validateBody(warn.replace("not re-tested", "see /tmp/x")).join()).toMatch(/\/tmp\//)
+		expect(validateBody(warn.replace("Time: ~12", "Time: re-scored ~12")).join()).toBeTruthy()
+	})
+	it("enforces per-field caps from one table", () => {
+		expect(validateBody(edit("Linked WI: none", `Linked WI: ${"x".repeat(FIELD_CAPS.linkedWi + 1)}`))[0]).toMatch(/linkedWi is \d+ chars, cap 200/)
+		expect(validateBody(edit('"t"', `"${"t".repeat(FIELD_CAPS.title + 1)}"`))[0]).toMatch(/title/)
+	})
+	it("rejects a malformed verdict line", () => {
+		expect(validateBody(good().replace(/^Verdict: .*$/m, "Verdict: approved"))[0]).toMatch(/expected verdict/)
+	})
+	it("makes renderBody throw rather than emit a body that breaks the shape", () => {
+		expect(() => renderBody([r("a", { observation: "see /tmp/a.png" })], ctxFull)).toThrow(/local \/tmp\/ path/)
+	})
+})
+
+describe("evidenceRef", () => {
+	it("collapses absolute paths to file names and keeps event names", () => {
+		expect(evidenceRef("evt=turn.completed screenshot /private/tmp/run/a.png")).toBe("evt=turn.completed screenshot a.png")
+		expect(renderSurfaces([r("a", { evidence: { log: "evt=x", screenshot: "/tmp/r/a.png" } })])).toBe(
+			"- [PASS] a — ok — evidence: evt=x · screenshot a.png (agent-inspected)",
+		)
 	})
 })

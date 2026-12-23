@@ -151,15 +151,25 @@ export const applyRetest = (first, second) => ({
 	round1: { status: first.status, observation: first.observation, evidence: first.evidence },
 })
 
+/** Evidence renders as event names or relative file names; an absolute or home-relative path collapses to its file name. @param {string} text */
+export const evidenceRef = (text) =>
+	text
+		.split(/\s+/)
+		.map((t) => (/^(?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/])/.test(t) ? (t.split(/[\\/]/).filter(Boolean).pop() ?? t) : t))
+		.join(" ")
+
 /** afv-qe Step 6 Manual-QE rows, verbatim shape. @param {Result[]} results */
 export function renderSurfaces(results) {
 	return results
 		.map((r) => {
 			const ev = r.evidence ?? {}
 			const proof =
-				[ev.log, ev.trace, ev.screenshot && `screenshot ${ev.screenshot} (agent-inspected)`].filter(Boolean).join(" · ") || "none"
+				[ev.log, ev.trace, ev.screenshot && `screenshot ${ev.screenshot} (agent-inspected)`]
+					.filter(Boolean)
+					.map((x) => evidenceRef(String(x)))
+					.join(" · ") || "none"
 			const cause = effective(r) === PENDING ? ` — pending: ${r.pendingReason}` : ""
-				return `- [${effective(r)}] ${r.surface} — ${r.observation ?? ""}${cause} — evidence: ${proof}`
+			return `- [${effective(r)}] ${r.surface} — ${r.observation ?? ""}${cause} — evidence: ${proof}`
 		})
 		.join("\n")
 }
@@ -203,7 +213,7 @@ export function renderBody(results, ctx) {
 			? `UNDECIDED — pending items${Object.keys(v.pendingByCause).length ? ` — ${formatPending(v.pendingByCause)}` : ""}`
 			: `${ICON[v.verdict]}${v.reasons.length ? `: ${v.reasons.join("; ")}` : ""}`
 	const l = ctx.logs
-	return [
+	const body = [
 		`QE manual validation — PR (item ${ctx.pr}) "${ctx.title}"`,
 		`VSIX built from head ${ctx.head}  ·  Ideal env: ${ctx.idealEnv}  ·  Time: ~${ctx.timeMin} min`,
 		"",
@@ -222,6 +232,145 @@ export function renderBody(results, ctx) {
 		`Coverage — Model(s): ${ctx.coverage.models}  ·  Org(s): ${ctx.coverage.orgs}  ·  Runtime: ${ctx.coverage.runtime}`,
 		`Environment — ${ctx.environment}`,
 	].join("\n")
+	const errors = v.ready ? validateBody(body) : []
+	if (errors.length) throw new Error(`sign-off body is not the Step 6 shape:\n${errors.join("\n")}`)
+	return body
+}
+
+const ROW_STATUSES = ["PASS", "FAIL", "NOT TESTED", "INCONCLUSIVE"]
+const SHA = "[0-9a-f]{7,40}"
+const escapeRe = (/** @type {string} */ x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
+/** Per-field free-text length caps; a longer field is run narrative that belongs outside the comment. */
+export const FIELD_CAPS = /** @type {const} */ ({
+	title: 120,
+	cut: 80,
+	idealEnv: 80,
+	surface: 80,
+	observation: 240,
+	evidence: 200,
+	beforeAfter: 300,
+	baselineSkipped: 200,
+	linkedWi: 200,
+	regressionGuard: 200,
+	verdictNote: 400,
+	models: 160,
+	orgs: 120,
+	environment: 220,
+})
+
+/** Run-narrative phrases; allowed only inside the Verdict approve-with-note clause. */
+export const NARRATIVE_PHRASES = ["re-scored", "round 1", "user's direction", "not re-tested"]
+
+/** Content that never belongs in the posted body; `narrative` rules are lifted inside the Verdict note. */
+const BANNED = [
+	{ rule: "local /private/tmp path", re: /\/private\/tmp/ },
+	{ rule: "local /tmp/ path", re: /\/tmp\// },
+	{ rule: "the token decisionNote", re: /decisionNote/ },
+	...NARRATIVE_PHRASES.map((p) => ({
+		rule: `run narrative "${p}"`,
+		re: new RegExp(escapeRe(p).replace(/'/g, "['’]").replace(/-/g, "-?"), "i"),
+		narrative: true,
+	})),
+]
+
+const VERDICT_RE = new RegExp(
+	`^Verdict: (?:${escapeRe(ICON.pass)}(?: \\(head moved: tested ${SHA}, now ${SHA}\\))?|${escapeRe(ICON.warn)}: (.+)|${escapeRe(ICON.block)}: (.+))$`,
+)
+
+/**
+ * One slot per Step 6 line; `fields` names each capture group's cap (null = uncapped).
+ * @typedef {{ key: string, template: string, re: RegExp | null, fields?: (keyof typeof FIELD_CAPS | null)[], rows?: boolean }} Slot
+ */
+
+/** @type {Slot[]} */
+export const SHAPE = [
+	{
+		key: "header",
+		template: 'QE manual validation — PR (item N) "<title>"  |  QE stable-cut validation — cut <PREV_TAG>→<version>',
+		re: /^QE (?:manual validation — PR \(item [^)]+\) "(.+)"|stable-cut validation — cut (.+))$/,
+		fields: ["title", "cut"],
+	},
+	{
+		key: "vsix",
+		template: 'VSIX built from head <sha>  ·  Ideal env: <os + setup, or "any">  ·  Time: ~<mins> min',
+		re: new RegExp(`^VSIX built from head (${SHA})  ·  Ideal env: (.+)  ·  Time: ~(\\d+) min$`, "i"),
+		fields: [null, "idealEnv", null],
+	},
+	{ key: "blank1", template: "", re: null },
+	{ key: "risky", template: "Risky surfaces tested:", re: /^Risky surfaces tested:$/ },
+	{
+		key: "rows",
+		template: `- [${ROW_STATUSES.join("|")}] <surface> — <observation> — evidence: <events / evidence file names · or "none">`,
+		re: new RegExp(`^- \\[(${ROW_STATUSES.join("|")})\\] (.+?) — (.+) — evidence: (.+)$`),
+		fields: [null, "surface", "observation", "evidence"],
+		rows: true,
+	},
+	{ key: "blank2", template: "", re: null },
+	{
+		key: "activation",
+		template: "Activation: [PASS|FAIL]   Console clean: [PASS|FAIL]",
+		re: /^Activation: \[(?:PASS|FAIL)\]   Console clean: \[(?:PASS|FAIL)\]$/,
+	},
+	{
+		key: "logs",
+		template: "Logs: <N> WARN/ERROR · teardown-failure: <none|N> · turns: <started>/<completed> · <full|partial (logging enabled late)>",
+		re: /^Logs: \d+ WARN\/ERROR · teardown-failure: (?:none|\d+) · turns: \d+\/\d+ · (?:full|partial \(logging enabled late\))$/,
+	},
+	{ key: "beforeAfter", template: "Before→after: <the confirming delta>", re: /^Before→after: (.+)$/, fields: ["beforeAfter"] },
+	{ key: "baseline", template: "Baseline skipped?: <none · or the kind skipped + why>", re: /^Baseline skipped\?: (.+)$/, fields: ["baselineSkipped"] },
+	{ key: "linkedWi", template: 'Linked WI: <W-XXXXXXXX — … · or "none">', re: /^Linked WI: (.+)$/, fields: ["linkedWi"] },
+	{ key: "regressionGuard", template: "Regression-guard: <add <unit|e2e|story> for X · or none>", re: /^Regression-guard: (.+)$/, fields: ["regressionGuard"] },
+	{ key: "blank3", template: "", re: null },
+	{
+		key: "verdict",
+		template: `Verdict: ${ICON.pass}  |  ${ICON.warn}: <note>  |  ${ICON.block}: <blocking issue>`,
+		re: VERDICT_RE,
+		fields: ["verdictNote", "verdictNote"],
+	},
+	{ key: "blank4", template: "", re: null },
+	{
+		key: "coverage",
+		template: "Coverage — Model(s): <id → mastra|claude, …>  ·  Org(s): <type/env · entitled?>  ·  Runtime: <salesforce|llmExpress>",
+		re: /^Coverage — Model\(s\): (.+)  ·  Org\(s\): (.+)  ·  Runtime: (?:salesforce|llmExpress)$/,
+		fields: ["models", "orgs"],
+	},
+	{ key: "environment", template: "Environment — <VSIX version (target) sha256 … · IDE · OS>", re: /^Environment — (.+)$/, fields: ["environment"] },
+]
+
+/** Strict Step 6 Manual-QE shape check; every error names the line and the rule. @param {string} body @returns {string[]} */
+export function validateBody(body) {
+	/** @type {string[]} */
+	const errors = []
+	const lines = body.replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n")
+	const excerpt = (/** @type {string} */ t) => (t.length > 60 ? `${t.slice(0, 57)}...` : t)
+	const check = (/** @type {Slot} */ slot, /** @type {number} */ i) => {
+		const text = lines[i]
+		const m = slot.re ? slot.re.exec(text) : text === "" ? [] : null
+		if (!m) return errors.push(`line ${i + 1}: expected ${slot.key} (${slot.template || "blank line"}), got "${excerpt(text)}"`)
+		slot.fields?.forEach((name, g) => {
+			const v = m[g + 1]
+			if (name && v !== undefined && v.length > FIELD_CAPS[name]) errors.push(`line ${i + 1}: ${name} is ${v.length} chars, cap ${FIELD_CAPS[name]}`)
+		})
+		if (slot.rows && /\[[^\]]*\]/.test(text.replace(/^- \[[^\]]*\]/, ""))) errors.push(`line ${i + 1}: row carries a [...] tag beyond the leading status`)
+	}
+	let i = 0
+	for (const slot of SHAPE) {
+		if (slot.rows) {
+			const start = i
+			while (i < lines.length && lines[i].startsWith("- ")) check(slot, i++)
+			if (i === start) errors.push(`line ${i + 1}: expected at least one surface row (${slot.template})`)
+			continue
+		}
+		if (i >= lines.length) errors.push(`line ${i + 1}: missing ${slot.key} (${slot.template || "blank line"})`)
+		else check(slot, i++)
+	}
+	if (i < lines.length) errors.push(`line ${i + 1}: unexpected extra line "${excerpt(lines[i])}"; the body is exactly the Step 6 block`)
+	lines.forEach((text, n) => {
+		const scanned = text.startsWith("Verdict: ") ? text.replace(/(approve with note: ).*$/, "$1") : text
+		for (const b of BANNED) if (b.re.test(b.narrative ? scanned : text)) errors.push(`line ${n + 1}: ${b.rule} is not allowed here`)
+	})
+	return errors
 }
 
 /** @param {string[]} argv */
