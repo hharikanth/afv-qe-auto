@@ -500,7 +500,7 @@ function main(argv) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	const argv = process.argv.slice(2)
-	(async () => (argv[0] === "post" ? postMain(argv.slice(1)) : main(argv)))().catch((e) => {
+	void (async () => (argv[0] === "post" ? postMain(argv.slice(1)) : main(argv)))().catch((e) => {
 		console.error(e instanceof Error ? e.message : String(e))
 		process.exit(1)
 	})
