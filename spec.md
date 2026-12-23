@@ -144,6 +144,13 @@ did not provision.
 - **Every pending item carries a `pendingReason`:** a fixed enum lets the end-of-run
   batch separate tooling gaps (`native-dialog`, `driver-gap`) from real consent
   prompts, at the cost of the worker classifying each give-up.
+- **Contract printed from the validator's consts, narrative split to `report.md`:**
+  the agent reads `signoff.mjs contract` first, so the rules it writes to cannot drift
+  from the check that gates the post. Cost: the comment stays terse and caveats live in
+  a local file the reviewer does not see unless the Verdict note carries them.
+- **Golden file plus a template-label sync test against afv-qe:** changing afv-qe's
+  Step 6 without updating this skill fails a test instead of silently posting a stale
+  shape. Cost: the test is skipped when afv-qe is not checked out beside this skill.
 
 ## Gotchas & Constraints
 
@@ -154,6 +161,8 @@ did not provision.
 - The agent usually runs inside a VS Code extension host, so its shell carries `ELECTRON_RUN_AS_NODE` and `VSCODE_*`; launching with them makes the binary behave as plain Node (`bad option`) or attach to the user's window, so `hosts.mjs` strips them.
 - A window reload rotates the log dir, so log offsets are re-marked after any
   reload.
+- Stale head policy: a post whose PR head moved since the tested head is refused by
+  default; `--override-stale` allows it only when the Verdict line records the move.
 - Keys and text reach VS Code through CDP input events only; OS-level input would
   collide with the user's own session.
 

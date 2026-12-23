@@ -45,7 +45,7 @@ surface, stop here and follow afv-qe's non-VSIX track.
 | `plan.mjs` | `preflight`, `summary` (counts + time per host count), `slots`, `validate` (scenario/coverage gate), `plan` (placement + the single human host), `defer` (re-queue onto the human host); pure, tested |
 | `hosts.mjs` | `prepare`, `launch`, `status`, `teardown` (pid-checked, root-confined) |
 | `cdp.mjs` | `targets`, `page`, `act`, `type`, `key`, `wtype`, `shot`, `log-mark`, `log-since`, `host-errors` |
-| `signoff.mjs` | deterministic verdict + afv-qe Step 6 body from `{RUN}/results/*.json`; refuses to post while any item is pending |
+| `signoff.mjs` | `contract` (print the Step 6/7 rules), verdict + Step 6 body from `{RUN}/results/*.json`, `report` (run narrative to `report.md`), `post` (Step 7 fail-closed post); refuses to post while any item is pending |
 
 ## Step 0 — Access preflight (first, before any other work)
 
@@ -155,13 +155,15 @@ Run `build-vsix.mjs cleanup --root {RUN}` to remove the build worktree, then `ho
 
 ## Step I — Sign-off
 
-**Dry run (`--dry-run`, the user says "dry run", or Step 0 found the PR merged or closed):** stop after drafting the verdict and body to `/tmp/qe-body.md` and `/tmp/qe-signoff.md`; do **not** run `gh pr comment`, the status poll, or the GUS write-back, and state "dry run — nothing posted". Posting requires the user to lift the dry run.
+**Dry run (`--dry-run`, the user says "dry run", or Step 0 found the PR merged or closed):** run `signoff.mjs post --dry-run` (it drafts `/tmp/qe-signoff.md` and posts nothing), do **not** run the status poll or the GUS write-back, and state "dry run — nothing posted". Posting requires the user to lift the dry run.
 
-1. Write `{RUN}/ctx.json` with every field of afv-qe's Step 6 Manual-QE block: `head`, `title`, `pr`, `idealEnv`, `timeMin`, `activation` (`PASS`|`FAIL`), `consoleClean` (boolean), `logs` (`warnError`, `teardownFailures`, `started`, `completed`, `full`), `beforeAfter`, `baselineSkipped`, `linkedWi`, `regressionGuard`, `coverage` (`models`, `orgs`, `runtime`), `environment` (the one-line string from afv-qe Step 6's command), plus `axes` for the verdict rules. Run `node .claude/skills/afv-qe-auto/scripts/signoff.mjs --results <(jq -s . {RUN}/results/*.json) --ctx {RUN}/ctx.json --body /tmp/qe-body.md`. `signoff.mjs` renders **afv-qe Step 6 line for line** and refuses (non-zero, no body) when any field is missing, so the post cannot drift from the template.
+0. **First action: run `node .claude/skills/afv-qe-auto/scripts/signoff.mjs contract`** and read it. It prints the Step 6/7 body shape, field caps, banned narrative, allowed Verdict forms and the stale-head policy from the same consts the validator uses, so write the body to that, not from memory.
+1. Write `{RUN}/ctx.json` with every field of afv-qe's Step 6 Manual-QE block: `head`, `title`, `pr`, `idealEnv`, `timeMin`, `activation` (`PASS`|`FAIL`), `consoleClean` (boolean), `logs` (`warnError`, `teardownFailures`, `started`, `completed`, `full`), `beforeAfter`, `baselineSkipped`, `linkedWi`, `regressionGuard`, `coverage` (`models`, `orgs`, `runtime`), `environment` (the one-line string from afv-qe Step 6's command), plus `axes` for the verdict rules. `environment`, `regressionGuard` and `beforeAfter` are template content only: one line, capped, no run narrative. Run `signoff.mjs --results <(jq -s . {RUN}/results/*.json) --ctx {RUN}/ctx.json --body /tmp/qe-body.md`; it renders **afv-qe Step 6 line for line** and refuses (non-zero, no body) when any field is missing or not template content.
 2. **`undecided` (exit 2)** means pending items remain: do not post. Hold the draft, say what is waiting, and finish Step G first. A run the user walked away from ends here with the draft and the pending list; it never posts a guessed verdict.
-3. On `pass`/`warn`/`block`, hand `/tmp/qe-body.md` to **afv-qe Step 7 unchanged**: the fail-closed marker build for `/tmp/qe-tested-head`, auto-post (afv-qe does not ask first), then the gate poll.
-4. A pending item's `pendingReason` rides on its row in the body and on the `UNDECIDED` verdict line (grouped by cause), so the draft shows why each item waits.
-5. The posted body is **exactly** afv-qe's Step 6 shape: no added header wording, no automation line, no per-row tags. Run details (hosts, ports, retries, org switches) live in `{RUN}/evidence/` and the local report, not in the comment.
+3. Write the run narrative with `signoff.mjs report --results <(jq -s . {RUN}/results/*.json) --ctx {RUN}/ctx.json --out {RUN}/report.md`: moved head, re-scores and decisions (`decisionNote`), rate-limit and model switches, retries, pending groups, hosts and ports. Optional inputs it reads: `ctx.movedHead` (`tested`, `current`), `ctx.run.hosts`, and per result `decisionNote`, `retries`, `switches`, `host`.
+4. On `pass`/`warn`/`block`, post with `signoff.mjs post --body /tmp/qe-body.md --verdict <pass|warn|block> --pr {PR}`: it runs afv-qe Step 7's fail-closed checks, builds the marker, auto-posts (afv-qe does not ask first) and polls the gate. Never hand-build a marker or run `gh pr comment` yourself. A moved PR head is refused; only `--override-stale` posts it, and the Verdict line must then say `head moved` with both short shas.
+5. A pending item's `pendingReason` rides on its row in the body and on the `UNDECIDED` verdict line (grouped by cause), so the draft shows why each item waits.
+6. The posted body is **exactly** afv-qe's Step 6 shape: no added header wording, no automation line, no tags on rows. Caveats go in `{RUN}/report.md` and the one short Verdict note clause, nowhere else; hosts, ports, retries and org switches live in `report.md` and `{RUN}/evidence/`, never in the comment.
 
 ## Known fixture traps
 
