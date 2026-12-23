@@ -13,6 +13,9 @@ import {
 	renderSurfaces,
 	retestCandidates,
 	validateBody,
+	postSignoff,
+	parsePostArgs,
+	bodyVerdict,
 	verdict,
 	NARRATIVE_PHRASES,
 	FIELD_CAPS,
@@ -230,5 +233,110 @@ describe("evidenceRef", () => {
 		expect(renderSurfaces([r("a", { evidence: { log: "evt=x", screenshot: "/tmp/r/a.png" } })])).toBe(
 			"- [PASS] a — ok — evidence: evt=x · screenshot a.png (agent-inspected)",
 		)
+	})
+})
+
+describe("postSignoff", () => {
+	const TESTED = "a".repeat(40)
+	const MOVED = "b".repeat(40)
+	const okBody = renderBody([r("a")], { ...ctxFull, head: "aaaaaaa" })
+	/** @param {{ files?: Record<string, string>, head?: string, poster?: string, changed?: string, states?: string[], rc?: string }} [o] */
+	const fake = (o = {}) => {
+		/** @type {string[][]} */
+		const calls = []
+		/** @type {Record<string, string>} */
+		const files = { "/b.md": okBody, "/h": `${TESTED}\n`, ...o.files }
+		const states = [...(o.states ?? ["-  pending", "7 success"])]
+		const deps = {
+			gh: (/** @type {string[]} */ a) => {
+				calls.push(a)
+				const j = a.join(" ")
+				if (j.startsWith("pr view")) return `${o.head ?? TESTED}\n`
+				if (j.startsWith("api user")) return `${o.poster ?? "User"}\n`
+				if (j.startsWith("pr diff")) return o.changed ?? "src/a.ts\n"
+				if (j.includes("/status")) return `${states.length > 1 ? states.shift() : states[0]}\n`
+				return ""
+			},
+			git: (/** @type {string[]} */ a) => {
+				calls.push(["git", ...a])
+				return o.rc ?? JSON.stringify({ productSourceSha: "c".repeat(40) })
+			},
+			read: (/** @type {string} */ p) => files[p] ?? "",
+			write: (/** @type {string} */ p, /** @type {string} */ t) => void (files[p] = t),
+			sleep: async () => {},
+		}
+		return { deps, calls, files }
+	}
+	const opts = { body: "/b.md", verdict: "pass", pr: "9", testedHeadFile: "/h", out: "/o.md" }
+	const posts = (/** @type {string[][]} */ calls) => calls.filter((c) => c[0] === "pr" && c[1] === "comment" || c.includes("PATCH"))
+
+	it("builds the marker, header, body and footer, posts once and polls the gate", async () => {
+		const { deps, calls, files } = fake()
+		const res = await postSignoff(opts, deps)
+		expect(files["/o.md"]).toBe(
+			`<!-- afv-qe:signoff sha=${TESTED} verdict=pass -->\n## AFV-QE sign-off\n\n${okBody}\n\n_Evidence follows the PR's QE Checklist flavor; it does not replace tests or code review._\n`,
+		)
+		expect(posts(calls)).toEqual([["pr", "comment", "9", "--body-file", "/o.md"]])
+		expect(res).toMatchObject({ posted: true, state: "success", expected: "success" })
+	})
+	it("aborts on a missing or unknown verdict, an empty body and a non-conforming body", async () => {
+		for (const verdict of [undefined, "", "approve"]) await expect(postSignoff({ ...opts, verdict }, fake().deps)).rejects.toThrow(/--verdict must be pass\|warn\|block/)
+		await expect(postSignoff(opts, fake({ files: { "/b.md": "\n" } }).deps)).rejects.toThrow(/empty/)
+		await expect(postSignoff(opts, fake({ files: { "/b.md": `${okBody}\nextra` } }).deps)).rejects.toThrow(/Step 6 shape/)
+		await expect(postSignoff({ ...opts, verdict: "block" }, fake().deps)).rejects.toThrow(/does not match/)
+	})
+	it("aborts on a head mismatch without posting", async () => {
+		const f = fake({ head: MOVED })
+		await expect(postSignoff(opts, f.deps)).rejects.toThrow(/tested a{40} but PR is now b{40}/)
+		expect(posts(f.calls)).toEqual([])
+	})
+	it("aborts on a non-full tested head and on a bot poster", async () => {
+		await expect(postSignoff(opts, fake({ files: { "/h": "abc" } }).deps)).rejects.toThrow(/full sha/)
+		await expect(postSignoff(opts, fake({ poster: "Bot" }).deps)).rejects.toThrow(/human GitHub user/)
+	})
+	it("lets --override-stale post only when the Verdict line names the move and both short shas", async () => {
+		const warn = (/** @type {string} */ note) =>
+			okBody.replace(/^Verdict: .*$/m, `Verdict: ⚠️ approve with note: ${note}`)
+		const o = { ...opts, verdict: "warn", overrideStale: true }
+		const bare = fake({ head: MOVED, files: { "/b.md": warn("minor") } })
+		await expect(postSignoff(o, bare.deps)).rejects.toThrow(/head moved/)
+		const half = fake({ head: MOVED, files: { "/b.md": warn("head moved since aaaaaaa") } })
+		await expect(postSignoff(o, half.deps)).rejects.toThrow(/bbbbbbb/)
+		const good = fake({ head: MOVED, files: { "/b.md": warn("head moved: tested aaaaaaa, now bbbbbbb") } })
+		await expect(postSignoff(o, good.deps)).resolves.toMatchObject({ posted: true, moved: true })
+		expect(good.files["/o.md"]).toMatch(`sha=${TESTED} verdict=warn`)
+		expect(posts(good.calls)).toHaveLength(1)
+		await expect(postSignoff({ ...o, overrideStale: false }, fake({ head: MOVED, files: good.files }).deps)).rejects.toThrow(/re-run AFV-QE/)
+	})
+	it("adds product=<sha> when the PR changes the release candidate and rejects a short one", async () => {
+		const f = fake({ changed: "a\n.github/release-candidate.json\n" })
+		await postSignoff({ ...opts, dryRun: true }, f.deps)
+		expect(f.files["/o.md"].split("\n")[0]).toBe(`<!-- afv-qe:signoff sha=${TESTED} product=${"c".repeat(40)} verdict=pass -->`)
+		expect(f.calls).toContainEqual(["git", "show", `${TESTED}:.github/release-candidate.json`])
+		const bad = fake({ changed: ".github/release-candidate.json\n", rc: JSON.stringify({ productSourceSha: "c1" }) })
+		await expect(postSignoff(opts, bad.deps)).rejects.toThrow(/productSourceSha/)
+	})
+	it("dry-run writes the file and posts nothing", async () => {
+		const f = fake()
+		const res = await postSignoff({ ...opts, dryRun: true }, f.deps)
+		expect(res.posted).toBe(false)
+		expect(f.files["/o.md"]).toBe(res.text)
+		expect(posts(f.calls)).toEqual([])
+	})
+	it("edits the named comment through gh api PATCH instead of creating one", async () => {
+		const f = fake()
+		await postSignoff({ ...opts, commentId: "123" }, f.deps)
+		expect(posts(f.calls)).toEqual([["api", "-X", "PATCH", "repos/{owner}/{repo}/issues/comments/123", "-F", "body=@/o.md"]])
+	})
+	it("reports a block as expecting failure and a stuck gate as pending", async () => {
+		const blocked = okBody.replace(/^Verdict: .*$/m, "Verdict: ❌ do not approve: HIGH surface FAIL")
+		const f = fake({ files: { "/b.md": blocked }, states: ["- pending", "9 failure"] })
+		await expect(postSignoff({ ...opts, verdict: "block" }, f.deps)).resolves.toMatchObject({ state: "failure", expected: "failure" })
+		const stuck = fake({ states: ["- pending"] })
+		await expect(postSignoff(opts, stuck.deps)).resolves.toMatchObject({ state: "pending", expected: "success" })
+	})
+	it("parses switches without letting them swallow the next flag", () => {
+		expect(parsePostArgs(["--body", "/b", "--override-stale", "--pr", "9", "--dry-run"])).toEqual({ body: "/b", "override-stale": true, pr: "9", "dry-run": true })
+		expect(bodyVerdict(okBody)).toBe("pass")
 	})
 })
