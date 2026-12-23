@@ -6,6 +6,8 @@
 // Usage:
 //   signoff.mjs --results results.json --ctx ctx.json [--body /tmp/qe-body.md]   # prints {verdict, ready, reasons, pending}
 //   signoff.mjs --results results.json --retest-list yes                           # ids of round 1 FAILs still to retest
+//   signoff.mjs contract                                                           # prints the Step 6/7 contract and validation rules
+//   signoff.mjs report --results results.json --ctx ctx.json --out {RUN}/report.md  # run narrative that stays out of the comment
 //   signoff.mjs post --body /tmp/qe-body.md --verdict pass|warn|block --pr N [--override-stale] [--dry-run] [--comment-id ID]
 import { execFileSync } from "node:child_process"
 import fs from "node:fs"
@@ -205,10 +207,25 @@ export const missingCtx = (ctx) => [
 
 const status = (/** @type {boolean} */ ok) => (ok ? "PASS" : "FAIL")
 
+/** Template-only ctx fields: one line, within cap, no narrative; the rest of the run goes to report.md. @param {Record<string, any>} ctx */
+export function templateFieldErrors(ctx) {
+	/** @type {string[]} */
+	const errors = []
+	for (const k of /** @type {const} */ (["environment", "regressionGuard", "beforeAfter"])) {
+		const v = String(ctx[k])
+		if (/[\r\n]/.test(v)) errors.push(`ctx.${k} must be one line; run narrative belongs in report.md`)
+		if (v.length > FIELD_CAPS[k]) errors.push(`ctx.${k} is ${v.length} chars, cap ${FIELD_CAPS[k]}; move detail to report.md`)
+		for (const p of NARRATIVE_PHRASES) if (v.toLowerCase().includes(p)) errors.push(`ctx.${k} carries run narrative "${p}"; move it to report.md`)
+	}
+	return errors
+}
+
 /** afv-qe Step 6 Manual-QE block, line for line; throws on a missing field so a partial body never posts. @param {Result[]} results @param {Ctx & Record<string, any>} ctx */
 export function renderBody(results, ctx) {
 	const missing = missingCtx(ctx)
 	if (missing.length) throw new Error(`sign-off ctx is missing: ${[...new Set(missing)].join(", ")}`)
+	const bad = templateFieldErrors(ctx)
+	if (bad.length) throw new Error(`sign-off ctx is not template content:\n${bad.join("\n")}`)
 	const v = verdict(results, ctx)
 	const line =
 		v.verdict === "undecided" || v.verdict === "invalid"
@@ -376,6 +393,57 @@ export function validateBody(body) {
 	return errors
 }
 
+/** Every rule here reads the same consts validateBody enforces, so the printed contract cannot drift from the check. */
+export function contractText() {
+	const caps = Object.entries(FIELD_CAPS).map(([k, n]) => `  ${k}: ${n}`)
+	return [
+		"QE sign-off contract (afv-qe Step 6 body, Step 7 post). Enforced by `signoff.mjs post` and `validateBody`.",
+		"",
+		"Body: exactly these lines in order, nothing before or after:",
+		...SHAPE.map((s) => (s.rows ? `${s.template}   (one or more)` : s.template || "(blank line)")),
+		"",
+		"Verdict forms (the only three):",
+		...VERDICTS.map((v) => `  ${v}: ${ICON[v]}${v === "pass" ? "" : ": <note>"}`),
+		"",
+		"Field length caps (chars):",
+		...caps,
+		"",
+		`Banned in the body: local /tmp paths, the token decisionNote, and run narrative (${NARRATIVE_PHRASES.map((p) => `"${p}"`).join(", ")}); narrative is allowed only in the approve-with-note clause.`,
+		"Caveats go in report.md and the one short Verdict note clause, nowhere else; rows carry no [...] tags beyond the leading status.",
+		"",
+		"Stale head: refused by default when the PR head moved since /tmp/qe-tested-head; allowed only with --override-stale and recorded on the Verdict line as `(head moved: tested <sha>, now <sha>)` or `head moved` with both short shas in the note.",
+		"Post only through `signoff.mjs post`; never hand-build the marker or run gh pr comment.",
+	].join("\n")
+}
+
+/** @param {string} s */
+const oneLine = (s) => String(s).replace(/\s+/g, " ").trim()
+
+/** Non-template run narrative for report.md: everything the validated comment must not carry. @param {Result[]} results @param {Ctx & Record<string, any>} ctx */
+export function renderReport(results, ctx) {
+	const v = verdict(results, ctx)
+	const out = [`# QE run report — PR ${ctx.pr ?? "?"} head ${ctx.head ?? "?"}`, "", `Verdict: ${v.verdict}${v.reasons.length ? ` — ${v.reasons.join("; ")}` : ""}`]
+	if (ctx.movedHead) out.push("", "## Head moved", `tested ${ctx.movedHead.tested}, now ${ctx.movedHead.current}`)
+	const hosts = ctx.run?.hosts ?? []
+	if (hosts.length) out.push("", "## Hosts", ...hosts.map((/** @type {Record<string, any>} */ h) => `- ${Object.entries(h).map(([k, x]) => `${k}=${x}`).join(" ")}`))
+	const groups = pendingByCause(results)
+	if (Object.keys(groups).length) out.push("", "## Pending by cause", ...Object.entries(groups).map(([c, ids]) => `- ${PENDING_REASON[/** @type {keyof typeof PENDING_REASON} */ (c)] ?? c} (${c}): ${ids.join(", ")}`))
+	const detail = results.flatMap((r) => {
+		/** @type {Record<string, any>} */
+		const x = r
+		const lines = []
+		if (x.round1) lines.push(`  - round 1: ${x.round1.status}${x.round1.observation ? ` — ${oneLine(x.round1.observation)}` : ""}; re-scored after retest`)
+		if (x.decision) lines.push(`  - decision: ${x.decision}${x.decisionNote ? ` — ${oneLine(x.decisionNote)}` : ""}`)
+		else if (x.decisionNote) lines.push(`  - note: ${oneLine(x.decisionNote)}`)
+		if (x.retries) lines.push(`  - retries: ${x.retries}`)
+		for (const s of x.switches ?? []) lines.push(`  - switch: ${oneLine(s)}`)
+		if (x.host) lines.push(`  - host: ${typeof x.host === "object" ? Object.entries(x.host).map(([k, y]) => `${k}=${y}`).join(" ") : x.host}`)
+		return lines.length ? [`- ${r.id} (${r.surface}, ${effective(r)})`, ...lines] : []
+	})
+	if (detail.length) out.push("", "## Per-scenario narrative", ...detail)
+	return `${out.join("\n")}\n`
+}
+
 const HEADER = "## AFV-QE sign-off"
 const FOOTER = "_Evidence follows the PR's QE Checklist flavor; it does not replace tests or code review._"
 const TESTED_HEAD_FILE = "/tmp/qe-tested-head"
@@ -487,6 +555,16 @@ async function postMain(argv) {
 }
 
 /** @param {string[]} argv */
+function reportMain(argv) {
+	const { flags } = parseArgs(argv)
+	if (!flags.results || !flags.ctx || !flags.out) throw new Error("report needs --results, --ctx and --out")
+	const results = JSON.parse(fs.readFileSync(flags.results, "utf8"))
+	const ctx = JSON.parse(fs.readFileSync(flags.ctx, "utf8"))
+	fs.writeFileSync(flags.out, renderReport(results, ctx))
+	console.log(`report -> ${flags.out}`)
+}
+
+/** @param {string[]} argv */
 function main(argv) {
 	const { flags } = parseArgs(argv)
 	const results = JSON.parse(fs.readFileSync(flags.results, "utf8"))
@@ -500,7 +578,13 @@ function main(argv) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
 	const argv = process.argv.slice(2)
-	void (async () => (argv[0] === "post" ? postMain(argv.slice(1)) : main(argv)))().catch((e) => {
+	const table = {
+		post: () => postMain(argv.slice(1)),
+		report: () => reportMain(argv.slice(1)),
+		contract: () => console.log(contractText()),
+	}
+	const sub = Object.hasOwn(table, argv[0]) ? table[/** @type {keyof typeof table} */ (argv[0])] : undefined
+	void (async () => (sub ? sub() : main(argv)))().catch((e) => {
 		console.error(e instanceof Error ? e.message : String(e))
 		process.exit(1)
 	})

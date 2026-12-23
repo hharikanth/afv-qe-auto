@@ -1,0 +1,33 @@
+[
+	{
+		"id": "gate",
+		"surface": "Settings gate",
+		"risk": "HIGH",
+		"status": "PASS",
+		"observation": "inert-key turn succeeds on the PR build",
+		"evidence": { "log": "evt=turn.completed", "trace": "trace.md#turn-3" }
+	},
+	{
+		"id": "banner",
+		"surface": "Rate-limit banner",
+		"risk": "MED",
+		"status": "PASS",
+		"observation": "banner renders and dismisses",
+		"visual": true,
+		"evidence": { "screenshot": "/private/tmp/afv-qe-auto/evidence/banner.png" }
+	},
+	{
+		"id": "export",
+		"surface": "Export Conversation",
+		"risk": "LOW",
+		"status": "PENDING-HUMAN",
+		"pendingReason": "native-dialog",
+		"decision": "PASS",
+		"decisionNote": "user confirmed the saved file opens",
+		"observation": "file saved",
+		"evidence": { "log": "evt=export.saved" },
+		"switches": ["claude-x rate limited, retried on gpt-y same org"],
+		"retries": 1,
+		"host": { "slot": "b", "port": 9334 }
+	}
+]

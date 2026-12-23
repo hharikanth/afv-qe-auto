@@ -1,0 +1,18 @@
+{
+	"head": "abcdef1",
+	"title": "fix: keep the gate open",
+	"pr": "1234",
+	"idealEnv": "any",
+	"timeMin": 12,
+	"activation": "PASS",
+	"consoleClean": true,
+	"logs": { "warnError": 0, "teardownFailures": 0, "started": 3, "completed": 3, "full": true },
+	"beforeAfter": "turn failed -> succeeds; WARN 3 -> 0",
+	"baselineSkipped": "none — both applicable baselines run",
+	"linkedWi": "W-12345678 — symptom absent in after-log ✅",
+	"regressionGuard": "add unit for gate fallback",
+	"coverage": { "models": "claude-x → claude, gpt-y → mastra", "orgs": "scratch/sdb · entitled", "runtime": "salesforce" },
+	"environment": "VSIX 4.43.1 (darwin-arm64) sha256 abcdef123456  ·  code 1.100  ·  macOS 15.1 arm64",
+	"run": { "hosts": [{ "slot": "a", "port": 9333, "model": "claude-x" }, { "slot": "b", "port": 9334, "model": "gpt-y" }] },
+	"movedHead": { "tested": "abcdef1", "current": "9f8e7d6" }
+}

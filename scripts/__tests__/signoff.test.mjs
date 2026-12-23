@@ -1,5 +1,8 @@
 // @ts-check
 // Unit tests for signoff.mjs: the verdict rules from afv-qe Step 6 and the pending-until-a-person-decides contract.
+import fs from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 import {
 	applyRetest,
@@ -20,6 +23,10 @@ import {
 	NARRATIVE_PHRASES,
 	FIELD_CAPS,
 	evidenceRef,
+	contractText,
+	renderReport,
+	templateFieldErrors,
+	SHAPE,
 } from "../signoff.mjs"
 
 /** @param {string} id @param {object} [extra] */
@@ -338,5 +345,91 @@ describe("postSignoff", () => {
 	it("parses switches without letting them swallow the next flag", () => {
 		expect(parsePostArgs(["--body", "/b", "--override-stale", "--pr", "9", "--dry-run"])).toEqual({ body: "/b", "override-stale": true, pr: "9", "dry-run": true })
 		expect(bodyVerdict(okBody)).toBe("pass")
+	})
+})
+
+const here = dirname(fileURLToPath(import.meta.url))
+const fixture = (/** @type {string} */ n) => fs.readFileSync(join(here, "fixtures", n), "utf8")
+const fxResults = JSON.parse(fixture("results.json"))
+const fxCtx = JSON.parse(fixture("ctx.json"))
+
+describe("contractText", () => {
+	const text = contractText()
+	it("derives caps, narrative phrases, verdict forms and the shape from the validator's own consts", () => {
+		for (const [k, n] of Object.entries(FIELD_CAPS)) expect(text).toContain(`${k}: ${n}`)
+		for (const p of NARRATIVE_PHRASES) expect(text).toContain(`"${p}"`)
+		for (const s of SHAPE.filter((x) => x.template)) expect(text).toContain(s.template)
+		for (const v of ["✅ OK to approve", "⚠️ approve with note: <note>", "❌ do not approve: <note>"]) expect(text).toContain(v)
+	})
+	it("states the caveat rule and the stale-head policy", () => {
+		expect(text).toMatch(/report\.md and the one short Verdict note clause, nowhere else/)
+		expect(text).toMatch(/refused by default.*only with --override-stale.*Verdict line/s)
+	})
+})
+
+describe("renderReport", () => {
+	const report = renderReport(fxResults, fxCtx)
+	it("carries the run narrative the comment must not", () => {
+		expect(report).toMatch(/tested abcdef1, now 9f8e7d6/)
+		expect(report).toMatch(/decision: PASS — user confirmed the saved file opens/)
+		expect(report).toMatch(/switch: claude-x rate limited/)
+		expect(report).toMatch(/retries: 1/)
+		expect(renderReport([r("x", { status: "PENDING-HUMAN", pendingReason: "native-dialog" })], fxCtx)).toMatch(/native OS dialog \(native-dialog\): x/)
+		expect(report).toMatch(/port=9334 model=gpt-y/)
+		expect(report).toMatch(/host: slot=b port=9334/)
+	})
+	it("records a retested row's round 1 outcome", () => {
+		const retested = applyRetest(r("a", { status: "FAIL", observation: "boom" }), r("a"))
+		expect(renderReport([retested], fxCtx)).toMatch(/round 1: FAIL — boom/)
+	})
+	it("keeps all of it out of the rendered body", () => {
+		const body = renderBody(fxResults, fxCtx)
+		expect(validateBody(body)).toEqual([])
+		expect(body).not.toMatch(/decisionNote|retries|switch|9334|9f8e7d6/)
+	})
+})
+
+describe("template-only ctx fields", () => {
+	it.each(["environment", "regressionGuard", "beforeAfter"])("rejects narrative, a newline or an overlong %s", (k) => {
+		for (const bad of ["fine\nsecond line", "x".repeat(400), "row was re-scored"]) {
+			expect(templateFieldErrors({ ...ctxFull, [k]: bad })).not.toEqual([])
+			expect(() => renderBody([r("a")], { ...ctxFull, [k]: bad })).toThrow(/not template content/)
+		}
+	})
+})
+
+describe("golden sign-off", () => {
+	it("renders the fixture byte for byte as the committed golden file", () => {
+		expect(`${renderBody(fxResults, fxCtx)}\n`).toBe(fixture("golden-body.md"))
+	})
+	it("passes the strict validator", () => {
+		expect(validateBody(fixture("golden-body.md"))).toEqual([])
+	})
+})
+
+describe("afv-qe Step 6 template sync", () => {
+	const skill = join(here, "..", "..", "..", "afv-qe", "SKILL.md")
+	const LABELS = [
+		"QE manual validation —",
+		"VSIX built from head",
+		"Risky surfaces tested:",
+		"Activation:",
+		"Logs:",
+		"Before→after:",
+		"Baseline skipped?:",
+		"Linked WI:",
+		"Regression-guard:",
+		"Verdict:",
+		"Coverage —",
+		"Environment —",
+	]
+	it.skipIf(!fs.existsSync(skill))("finds every label in afv-qe's Step 6 and in this renderer's output", () => {
+		const step6 = fs.readFileSync(skill, "utf8").split(/^## Step 6 /m)[1]?.split(/^## Step 7 /m)[0] ?? ""
+		expect(step6).not.toBe("")
+		const body = fixture("golden-body.md")
+		for (const label of LABELS) {
+			expect(step6, `afv-qe Step 6 lost "${label}"; update signoff.mjs`).toContain(label)
+			expect(body, `renderer lost "${label}"`).toContain(label)
+		}
 	})
 })
